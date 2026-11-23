@@ -13,7 +13,6 @@ use remux_sdks::{
 use crate::state::{
     browser_metadata_country_code, clear_credentials, get_or_create_device_id,
     get_origin, get_stored_server, store_credentials, StoredServer, FAVICON,
-    TAILWIND_CSS, THEME_CSS,
 };
 
 mod components;

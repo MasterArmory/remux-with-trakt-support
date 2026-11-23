@@ -108,15 +108,15 @@ async fn prepare_squash(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
-/// Fixed a bug in this migration's own SQL after it had already shipped (a
-/// 3+-way duplicate cluster sharing one relation target violated
-/// `uniq_media_relation` — see the file's current comments for the actual
-/// fix). Installs where it already ran successfully before the fix must not
+/// Fixed bugs in this migration's own SQL after it had already shipped (a
+/// 3+-way duplicate cluster sharing one relation target, then a loser whose
+/// winner was itself a loser — see the file's current comments for the
+/// fixes). Installs where it already ran successfully before a fix must not
 /// be told "previously applied but has been modified" on upgrade: patch the
 /// stored checksum to match the corrected file, exactly like `prepare_squash`
 /// does for the squash migration, so they're treated as already-satisfied
 /// rather than re-run or rejected. Installs where it never succeeded (the
-/// bug in question, or brand new) are unaffected — they just run the fixed
+/// bugs above, or brand new) are unaffected — they just run the fixed
 /// version fresh.
 const DEDUPE_EXTERNAL_IDS_VERSION: i64 = 202609080001;
 
@@ -198,32 +198,6 @@ async fn vacuum_if_needed(pool: &SqlitePool) -> Result<()> {
             .execute(&mut *conn)
             .await?;
     }
-    Ok(())
-}
-
-async fn backfill_certification_age(pool: &SqlitePool) -> Result<()> {
-    let config = Settings::get_config_or_default(pool).await;
-    let rows = sqlx::query_as::<_, (uuid::Uuid, String)>(
-        "SELECT id, certification FROM media WHERE certification IS NOT NULL AND certification_age IS NULL",
-    )
-    .fetch_all(pool)
-    .await?;
-
-    for (id, certification) in rows {
-        if let Some(age) = crate::localization::ratings::resolve_rating_age(
-            Some(&certification),
-            config
-                .metadata_country_code
-                .as_deref(),
-        ) {
-            sqlx::query("UPDATE media SET certification_age = ?1 WHERE id = ?2")
-                .bind(age)
-                .bind(id)
-                .execute(pool)
-                .await?;
-        }
-    }
-
     Ok(())
 }
 
@@ -470,9 +444,12 @@ pub async fn migrate_channel_ids(pool: &SqlitePool) -> Result<()> {
 }
 
 pub async fn checkpoint_db(pool: &SqlitePool) {
-    sqlx::query("PRAGMA wal_checkpoint(FULL)")
+    if let Err(e) = sqlx::query("PRAGMA wal_checkpoint(FULL)")
         .execute(pool)
-        .await;
+        .await
+    {
+        tracing::warn!(error = %e, "WAL checkpoint failed");
+    }
 }
 
 #[derive(
@@ -538,5 +515,126 @@ impl<'q> QueryBuilderExt<'q> for sqlx::QueryBuilder<'q, sqlx::Sqlite> {
         }
 
         self.push(")");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// SQL in this crate names media kinds as string literals (`kind = 'movie'`,
+    /// `kind IN ('season', 'episode')`). Each must be a value `MediaKind` (or
+    /// `OpendalKind`, for `opendal_files.media_kind`) actually stores, or a
+    /// renamed variant would silently make a query match nothing.
+    #[test]
+    fn media_kind_literals_in_sql_are_real_kinds() {
+        use std::str::FromStr;
+        let kind_list = regex::Regex::new(
+            r"(\w*kind)\s*(?:=|!=|<>|IN|NOT IN)\s*\(?\s*((?:'[a-z_]+'\s*,?\s*)+)",
+        )
+        .unwrap();
+        let literal = regex::Regex::new(r"'([a-z_]+)'").unwrap();
+        let mut checked = 0;
+        let mut bad = vec![];
+        let mut stack = vec![std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src"
+        ))];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry
+                    .unwrap()
+                    .path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path
+                    .extension()
+                    .is_none_or(|e| e != "rs")
+                {
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).unwrap();
+                for found in kind_list.captures_iter(&source) {
+                    let column = &found[1];
+                    for value in literal.captures_iter(&found[2]) {
+                        let value = &value[1];
+                        let known = match column {
+                            "media_kind" => {
+                                crate::addons::opendal::OpendalKind::from_str(value)
+                                    .is_ok()
+                            }
+                            c if c.ends_with("kind")
+                                && c != "program_kind"
+                                && c != "collection_kind" =>
+                            {
+                                super::MediaKind::from_str(value).is_ok()
+                            }
+                            _ => true,
+                        };
+                        checked += 1;
+                        if !known {
+                            bad.push(format!(
+                                "{}: {column} = '{value}'",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            checked > 50,
+            "the scan found the SQL kind literals ({checked})"
+        );
+        assert!(bad.is_empty(), "unknown kinds in SQL: {bad:#?}");
+    }
+
+    /// X shares an imdb id with Y, and Y a tmdb id with Z, so the dedupe maps
+    /// X -> Y -> Z. X's season must end up under Z, not under Y (itself a
+    /// loser, whose delete would cascade the season away).
+    #[tokio::test]
+    async fn dedupe_follows_winner_chains() {
+        let db = super::connect("sqlite::memory:", 10_000)
+            .await
+            .unwrap();
+        // Schema as it was right before the dedupe, while duplicates could exist.
+        let mut pre_dedupe = sqlx::migrate!("./migrations");
+        pre_dedupe.migrations = pre_dedupe
+            .migrations
+            .iter()
+            .filter(|m| m.version < super::DEDUPE_EXTERNAL_IDS_VERSION)
+            .cloned()
+            .collect();
+        pre_dedupe
+            .run(&db)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            r#"
+            INSERT INTO media (id, title, kind, external_ids, created_at, updated_at) VALUES
+                ('z', 'Show', 'series', '{"tmdb": 1}', '2026-01-01', '2026-01-01'),
+                ('y', 'Show', 'series', '{"tmdb": 1, "imdb": "tt1"}', '2026-01-02', '2026-01-02'),
+                ('x', 'Show', 'series', '{"imdb": "tt1"}', '2026-01-03', '2026-01-03');
+            INSERT INTO media (id, title, kind, parent_id, created_at, updated_at) VALUES
+                ('season', 'Season 1', 'season', 'x', '2026-01-03', '2026-01-03');
+            "#,
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        sqlx::raw_sql(include_str!(
+            "../../migrations/202609080001_dedupe_movie_series_external_ids.sql"
+        ))
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let parent: Option<String> =
+            sqlx::query_scalar("SELECT parent_id FROM media WHERE id = 'season'")
+                .fetch_optional(&db)
+                .await
+                .unwrap();
+        assert_eq!(parent.as_deref(), Some("z"));
     }
 }

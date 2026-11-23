@@ -1,3 +1,366 @@
+# [0.42.0](https://github.com/lostb1t/remux/compare/v0.41.1...v0.42.0) (2026-11-22)
+
+
+### Bug Fixes
+
+* an empty description no longer overwrites a stored one ([#727](https://github.com/lostb1t/remux/issues/727)) ([bbd6ca3](https://github.com/lostb1t/remux/commit/bbd6ca3b9055e40522a4dded4d49737b8055986c))
+* ask stream add-ons for episodes by the numbering they use ([#720](https://github.com/lostb1t/remux/issues/720)) ([0ecee02](https://github.com/lostb1t/remux/commit/0ecee02f7a190100b044f18e58b700319386d28d))
+* **devices:** stop tracking 4K playback on a device marked as no 4K, and style the details button with a class ([6b9361d](https://github.com/lostb1t/remux/commit/6b9361d3a63b202399335f904a214b79c3d82fd1))
+* episodes that moved to another number no longer show up twice ([#735](https://github.com/lostb1t/remux/issues/735)) ([028b473](https://github.com/lostb1t/remux/commit/028b473b3ea03e640672110caac791d8a29c3fc0)), closes [#733](https://github.com/lostb1t/remux/issues/733)
+* file addons keep their subtitles, and subtitle files are reported as external (fixes [#734](https://github.com/lostb1t/remux/issues/734)) ([c3aac66](https://github.com/lostb1t/remux/commit/c3aac664ec98cf2528ff6cf6da8a853f1f8dbb1d))
+* keep the IPTV guide when the EPG download fails or comes back empty ([#723](https://github.com/lostb1t/remux/issues/723)) ([a8d287a](https://github.com/lostb1t/remux/commit/a8d287afd45e5e6b7e5b69d127a90f49fcc4b16a))
+* keep the RemuxDB audience rating when metadata is refreshed ([#717](https://github.com/lostb1t/remux/issues/717)) ([8d76628](https://github.com/lostb1t/remux/commit/8d766284ddaf850f1efba6814ee57b5713d6e851))
+* let any signed-in user read the encoding configuration ([#711](https://github.com/lostb1t/remux/issues/711)) ([143bbe6](https://github.com/lostb1t/remux/commit/143bbe6c2f93313aaa815229a0970510b1405227))
+* list subtitle files next to a video on the item, so external players get them ([#730](https://github.com/lostb1t/remux/issues/730)) ([62d0a76](https://github.com/lostb1t/remux/commit/62d0a768a8e84fe505da850bd853f9a787e45123)), closes [#728](https://github.com/lostb1t/remux/issues/728)
+* **livetv:** report favourite channels in the Live TV channel routes ([#722](https://github.com/lostb1t/remux/issues/722)) ([05ec345](https://github.com/lostb1t/remux/commit/05ec3454f96559683a1489d8ccb9eb1be372ebfc))
+* pin the addon video by a unique title when sources disagree on air dates ([#708](https://github.com/lostb1t/remux/issues/708)) ([20909f1](https://github.com/lostb1t/remux/commit/20909f104488d33727665d69639d57a39b31994b)), closes [#576](https://github.com/lostb1t/remux/issues/576)
+* play add-on trailers that open by id, list their source and run under three minutes ([5437640](https://github.com/lostb1t/remux/commit/5437640bd78991f0988a1c27f86e498c1557c40f))
+* **ratings:** keep the RemuxDB audience rating when TMDB sends nothing on refresh ([b751bf3](https://github.com/lostb1t/remux/commit/b751bf3a196cfcd9719fef58701409b476175bd5))
+* replacing all metadata removes what no addon returns any more ([#732](https://github.com/lostb1t/remux/issues/732)) ([eff8904](https://github.com/lostb1t/remux/commit/eff8904f8ff9eb59203cc96dbef91d3b7f078ef7))
+* send the series poster tag for every season and episode ([#718](https://github.com/lostb1t/remux/issues/718)) ([5f5ab67](https://github.com/lostb1t/remux/commit/5f5ab67c411bfe6d5c2bb6862145dfb454f0dbe8))
+* **stremio:** an empty episode overview is no overview ([#724](https://github.com/lostb1t/remux/issues/724)) ([ada83db](https://github.com/lostb1t/remux/commit/ada83db737685a8bceae797a774f8e44f22b8fd7))
+* **subtitles:** cache extracted PGS tracks instead of re-reading the file per request ([#712](https://github.com/lostb1t/remux/issues/712)) ([24c2e1f](https://github.com/lostb1t/remux/commit/24c2e1f7d1729a9927be6dfeb435b230deaf5b11)), closes [#561](https://github.com/lostb1t/remux/issues/561)
+* **subtitles:** serve only font types from attachments and record when they were never read ([afec0cd](https://github.com/lostb1t/remux/commit/afec0cdb6a3b4c00df64d48df5716420b546fc66))
+* **tmdb:** an episode without an overview takes the default-language name, so new episodes keep their real name ([298407f](https://github.com/lostb1t/remux/commit/298407f25a2312a59d5e3abf5153f0c2f26b0872))
+* **tmdb:** ask for the PNG of an SVG logo ([#719](https://github.com/lostb1t/remux/issues/719)) ([dc8aaec](https://github.com/lostb1t/remux/commit/dc8aaece9dcf08940a9f5ff45a305949aad50ba0))
+* **tmdb:** episode names and overviews in the metadata language ([#729](https://github.com/lostb1t/remux/issues/729)) ([8bae48d](https://github.com/lostb1t/remux/commit/8bae48d56b1d1d6b23c3064875ab99e19dd4b4ae))
+* **tmdb:** fetch logos at 1280px so they stay sharp on 4K screens ([f80f22e](https://github.com/lostb1t/remux/commit/f80f22ec4865aa47bbe192dae0b21efbfdf64e99))
+
+
+### Features
+
+* **dashboard:** explain that Latest is usually a home row on the collection form ([c3383e8](https://github.com/lostb1t/remux/commit/c3383e8e3279cec895ec95d856654d20000a0b63))
+* **devices:** let an admin set whether a device supports 4K ([#721](https://github.com/lostb1t/remux/issues/721)) ([fafb869](https://github.com/lostb1t/remux/commit/fafb8690d8bc978d44503d3912ad5f44d239ad45))
+* play add-on trailers in every client, including Trailerio's ([#716](https://github.com/lostb1t/remux/issues/716)) ([93c0a5c](https://github.com/lostb1t/remux/commit/93c0a5c8c0be438d079df93dd5e5fdfb427b29eb))
+* **subtitles:** serve embedded fonts as MediaAttachments ([#713](https://github.com/lostb1t/remux/issues/713)) ([7891672](https://github.com/lostb1t/remux/commit/78916723b36dd44facd43424a913faadc3571d48))
+* **tasks:** clean the subtitle cache daily ([#714](https://github.com/lostb1t/remux/issues/714)) ([2bb1c2f](https://github.com/lostb1t/remux/commit/2bb1c2fa2ba9988d19ab19bf9781fdff8fbad751)), closes [#712](https://github.com/lostb1t/remux/issues/712) [#713](https://github.com/lostb1t/remux/issues/713)
+* **tasks:** fold the cache tasks into Clean Cache Directory and Clear Cache ([af53760](https://github.com/lostb1t/remux/commit/af5376024d5ce1e88be47951c5706ca9fcab1f46))
+
+## [0.41.1](https://github.com/lostb1t/remux/compare/v0.41.0...v0.41.1) (2026-11-15)
+
+
+### Bug Fixes
+
+* always send MediaStream.IsDefault and Type ([b628406](https://github.com/lostb1t/remux/commit/b628406963a8ff637b44d8cd6275e443168f7a1d))
+* always send MediaStream.IsOriginal ([#710](https://github.com/lostb1t/remux/issues/710)) ([c6d3d01](https://github.com/lostb1t/remux/commit/c6d3d01998befb825b9bc74c3d91c97da19fe520))
+* **hls:** size the playlist from the file's probed duration ([#705](https://github.com/lostb1t/remux/issues/705)) ([919bb6c](https://github.com/lostb1t/remux/commit/919bb6cef0dc05882cf1181d36820ed3377a9247))
+* **ws:** send UserDataChanged's UserId without dashes ([#706](https://github.com/lostb1t/remux/issues/706)) ([fc6a331](https://github.com/lostb1t/remux/commit/fc6a331c4da180b6492c72a482fdca3ae3a31174))
+* **ws:** send UserDeleted's user id without dashes ([46eddba](https://github.com/lostb1t/remux/commit/46eddbac44c012ea3f39d8e0f643416596926e27))
+
+# [0.41.0](https://github.com/lostb1t/remux/compare/v0.40.0...v0.41.0) (2026-11-14)
+
+
+### Bug Fixes
+
+* honor Filters=Likes and Filters=Dislikes in item listings ([#685](https://github.com/lostb1t/remux/issues/685)) ([f6bd8ce](https://github.com/lostb1t/remux/commit/f6bd8ce83e71c4aa59e44ee853623125bc97d6c9))
+* include Remux Web in the desktop builds ([59ded94](https://github.com/lostb1t/remux/commit/59ded94c416dbb41346875066fbfa878a3f881a2))
+* keep a picked version tied to its own episode or movie after opening another one ([#698](https://github.com/lostb1t/remux/issues/698)) ([e541ec1](https://github.com/lostb1t/remux/commit/e541ec1afd9724483e57d292ad11d051410e1d65))
+* let live TV be paused and rewound for 30 minutes (fixes [#146](https://github.com/lostb1t/remux/issues/146)) ([#692](https://github.com/lostb1t/remux/issues/692)) ([30a92ec](https://github.com/lostb1t/remux/commit/30a92ec0b37bb1609f214d02edc8e8bde2af9afb))
+* lock down the internal stream link, fix saving library options and stop hiding compiler warnings ([#700](https://github.com/lostb1t/remux/issues/700)) ([4342a4f](https://github.com/lostb1t/remux/commit/4342a4f810b40258b78a50b79620e02372bf2381))
+* log a meta addon 404 as debug instead of an error (fixes [#687](https://github.com/lostb1t/remux/issues/687)) ([cd837ba](https://github.com/lostb1t/remux/commit/cd837ba001fae2804deefd42fb44b838278745b6))
+* only recall a remembered track index on the release it was picked on ([#689](https://github.com/lostb1t/remux/issues/689)) ([2ba07b3](https://github.com/lostb1t/remux/commit/2ba07b322053660b45d31ee05e9472fa0ad76f38))
+* play the URL inside a .strm file instead of looking it up on the share ([d68e5b2](https://github.com/lostb1t/remux/commit/d68e5b2dd6a11be548d8379cfa34c2750a4e1fb3))
+* play the version you picked on Android TV with an external player (fixes [#696](https://github.com/lostb1t/remux/issues/696)) ([#697](https://github.com/lostb1t/remux/issues/697)) ([e8d821e](https://github.com/lostb1t/remux/commit/e8d821ecec02accf2c4ac0b2650bf6ebe667ede5))
+* **playback:** stop leaking ffmpeg transcodes from retried and stopped sessions ([#701](https://github.com/lostb1t/remux/issues/701)) ([fab51e7](https://github.com/lostb1t/remux/commit/fab51e7d85dd012adae70f01194304b78576f2b2)), closes [#613](https://github.com/lostb1t/remux/issues/613)
+* refuse AIOStreams error clips on direct streams and item lookups ([#699](https://github.com/lostb1t/remux/issues/699)) ([d7ea6f6](https://github.com/lostb1t/remux/commit/d7ea6f676354f3ad0f9dec4cdf7a630330fbeaba)), closes [#622](https://github.com/lostb1t/remux/issues/622)
+* report played percentage and episode counts for series and seasons ([#686](https://github.com/lostb1t/remux/issues/686)) ([216f2ca](https://github.com/lostb1t/remux/commit/216f2caa4cd013e19ea62d864b95518fae6ff710))
+* serialize the user id without dashes and skip empty device profile fields ([abe0d9e](https://github.com/lostb1t/remux/commit/abe0d9e297f9d4483c6229e386e910316441e8e7))
+* show subtitle files next to a video on a WebDAV share ([#688](https://github.com/lostb1t/remux/issues/688)) ([8203d0c](https://github.com/lostb1t/remux/commit/8203d0cc0e95636e13e2d94fd28f70636da3bed5))
+* skip a release whose host never accepts the connection ([9a44fdc](https://github.com/lostb1t/remux/commit/9a44fdc2316c35c9bf474348a07bd3665d975cdd))
+* stop a live TV channel from restarting on every playlist refresh (fixes [#690](https://github.com/lostb1t/remux/issues/690)) ([#691](https://github.com/lostb1t/remux/issues/691)) ([d14752f](https://github.com/lostb1t/remux/commit/d14752f45ab86a7ac8ddabb17ca5d8042f09d71e))
+* write item query parameters with the names Jellyfin expects ([5f79d70](https://github.com/lostb1t/remux/commit/5f79d7078c1f7a731de949151904db80f5ebce52))
+
+
+### Features
+
+* add a setting to turn all stream groups on or off ([41dca97](https://github.com/lostb1t/remux/commit/41dca97b30543b0e57e57c1dc84e7c70421ac826))
+* add a Watchlist library and a watchlist rule for collections ([#693](https://github.com/lostb1t/remux/issues/693)) ([1a9f802](https://github.com/lostb1t/remux/commit/1a9f8027da4b71aba550c0b60937d585f437150b))
+* add an option to enable new IPTV channels automatically (fixes [#30](https://github.com/lostb1t/remux/issues/30)) ([#695](https://github.com/lostb1t/remux/issues/695)) ([47ccd78](https://github.com/lostb1t/remux/commit/47ccd7896c8d1d73dc5ed88b9df56bc1d23d51f2))
+* pick a version that fits the device's bitrate limit ([#681](https://github.com/lostb1t/remux/issues/681)) ([975304b](https://github.com/lostb1t/remux/commit/975304b3496d170c5d5b56275071f16a729267d4))
+* prefer 4K over low resolutions on screens that scale it down ([#684](https://github.com/lostb1t/remux/issues/684)) ([6ebc836](https://github.com/lostb1t/remux/commit/6ebc83643dddcb08f23b07684bc79583daa2f020))
+* report Jellyfin 12.4 as the server version ([cdadca3](https://github.com/lostb1t/remux/commit/cdadca32b8bc79a6c926b56bb57078d64c0f731c))
+
+# [0.40.0](https://github.com/lostb1t/remux/compare/v0.39.0...v0.40.0) (2026-11-07)
+
+
+### Bug Fixes
+
+* accept addon manifests that list resources we don't know ([6fabdc6](https://github.com/lostb1t/remux/commit/6fabdc64c6cf01e2d655242e5a1f8874fb64a098))
+* don't let browsers reuse stale copies of patched web pages ([fc879f0](https://github.com/lostb1t/remux/commit/fc879f043d7553583f0b7d6d65764c8b3c27557c))
+* don't map text subtitles into progressive transcodes that fail on them ([6aaba0d](https://github.com/lostb1t/remux/commit/6aaba0d13dcc65cb69a54ee99d24298e5ad0a78e))
+* keep catalog items when a later catalog page fails to load ([#666](https://github.com/lostb1t/remux/issues/666)) ([8455bea](https://github.com/lostb1t/remux/commit/8455beaa3e0848448bea00fa608c36ba2e1c1e71))
+* keep streams in sync on long plays when the server re-encodes video ([#678](https://github.com/lostb1t/remux/issues/678)) ([b3f1f83](https://github.com/lostb1t/remux/commit/b3f1f8388e117ed8b8c28491e95dab00f2716275))
+* keep the chosen audio track when the server scales or tone-maps video (fixes [#526](https://github.com/lostb1t/remux/issues/526)) ([8b83990](https://github.com/lostb1t/remux/commit/8b83990542144d0ae75c04cdcc0b7d33cfd6c207))
+* keep the item page when picking a version in jellyfin-web 12.x (fixes [#673](https://github.com/lostb1t/remux/issues/673)) ([eb1f8ce](https://github.com/lostb1t/remux/commit/eb1f8ce9cb5701dcde30f78a916608e66eeab887))
+* keep the same version playing when you change audio track ([#679](https://github.com/lostb1t/remux/issues/679)) ([d01fbfa](https://github.com/lostb1t/remux/commit/d01fbfafd99c4989ea4dd1ffeb52cf1f206db557))
+* load dashboard styles before first paint ([#654](https://github.com/lostb1t/remux/issues/654)) ([42bd273](https://github.com/lostb1t/remux/commit/42bd273636e4b1be1a82eba96af2d77877731594))
+* make the bitrate test return random data of exactly the requested size ([ff64112](https://github.com/lostb1t/remux/commit/ff641127de42c03dcd00d311aad4fb9a4690e22e))
+* only offer the media kind filter on a user's filters, not on collections ([5f71376](https://github.com/lostb1t/remux/commit/5f71376847168ee50875042a3b8494a231938dba))
+* play 4K HEVC on LG webOS and Samsung Tizen TVs ([#677](https://github.com/lostb1t/remux/issues/677)) ([d3fcfaa](https://github.com/lostb1t/remux/commit/d3fcfaab3d4777aa0a77f06faef4b71a932a1bce))
+* report why a WebDAV file could not be served instead of always 404 ([cf3e56c](https://github.com/lostb1t/remux/commit/cf3e56cba3edf3cf29ff54543d5f9c153475de6d))
+* return MediaSources when an item is fetched by version id (fixes [#661](https://github.com/lostb1t/remux/issues/661)) ([872f03f](https://github.com/lostb1t/remux/commit/872f03f92ffce287badb498debb2473af3a1ef28))
+* show external subtitles without a language and link them to their video ([#670](https://github.com/lostb1t/remux/issues/670)) ([3351c9f](https://github.com/lostb1t/remux/commit/3351c9fe2f0dcd5c6dc3aec72635bdc0b0e0f051))
+* transcode audio the client can't play and keep surround channels (fixes [#636](https://github.com/lostb1t/remux/issues/636)) ([#644](https://github.com/lostb1t/remux/issues/644)) ([08c6e3c](https://github.com/lostb1t/remux/commit/08c6e3cf3da9fd15cb2cf3384a7ec9fdb3819a40))
+* treat an empty meta from a Stremio addon as an unknown title ([#671](https://github.com/lostb1t/remux/issues/671)) ([6a1d873](https://github.com/lostb1t/remux/commit/6a1d873477ceb5c84817d8d417c013302bd810e2))
+* use your own local subtitles and prefer them over provider ones ([#657](https://github.com/lostb1t/remux/issues/657)) ([b5fa933](https://github.com/lostb1t/remux/commit/b5fa933a4663031620fa2787cd1eb6525c2cdc82))
+
+
+### Features
+
+* let admins force the default library order for everyone ([#663](https://github.com/lostb1t/remux/issues/663)) ([d61a08e](https://github.com/lostb1t/remux/commit/d61a08e327c83bc0f5ab33379614e3880b5747a9))
+* let clients see whether the library order is forced ([fbc6a62](https://github.com/lostb1t/remux/commit/fbc6a62eb8f538605a2c92f14b2ea12708bbdace))
+* rank the streams in a group and optionally the groups themselves ([#672](https://github.com/lostb1t/remux/issues/672)) ([d9270da](https://github.com/lostb1t/remux/commit/d9270daa88966bedace888d8b42e2ff49071f2f9))
+* remember the language you last chose for audio and subtitles ([#680](https://github.com/lostb1t/remux/issues/680)) ([5efb249](https://github.com/lostb1t/remux/commit/5efb24944ebfd11223e369173743a073acd62857))
+* **sdks:** fetch recap and outro segments from IntroDB ([#660](https://github.com/lostb1t/remux/issues/660)) ([bdec31c](https://github.com/lostb1t/remux/commit/bdec31cf7a07653c1017dee9840082c9ea6152f2))
+* show upcoming movies, shows and episodes in their own library ([#667](https://github.com/lostb1t/remux/issues/667)) ([eeb99fe](https://github.com/lostb1t/remux/commit/eeb99fec31ae9e1c820175c1542ceff7ed5fd229))
+
+
+### Performance Improvements
+
+* make loading libraries with an upcoming collection fast ([#669](https://github.com/lostb1t/remux/issues/669)) ([d2e1452](https://github.com/lostb1t/remux/commit/d2e1452d2e2c87fdf29377b2f467fcbc7b2ef3e9))
+
+# [0.39.0](https://github.com/lostb1t/remux/compare/v0.38.2...v0.39.0) (2026-11-01)
+
+
+### Bug Fixes
+
+* keep secrets out of server logs ([18a0314](https://github.com/lostb1t/remux/commit/18a031442f2401eff6436735ba2280d2cae5869c))
+* keep trying peer ports after rqbit 9 update ([d0b984b](https://github.com/lostb1t/remux/commit/d0b984b18a69c0912d905b7eec66b5c5f66fd130))
+* let iOS seek and play music from Remux ([#655](https://github.com/lostb1t/remux/issues/655)) ([0e05e57](https://github.com/lostb1t/remux/commit/0e05e57ba61de8cc38ffb5c458010d01b974379c))
+* play live TV in the browser instead of handing it the raw TS stream ([#650](https://github.com/lostb1t/remux/issues/650)) ([689aa19](https://github.com/lostb1t/remux/commit/689aa199dcf0b0be7d3e298b0cb8321dafc36025))
+* send browser user agent for IPTV requests ([1306db4](https://github.com/lostb1t/remux/commit/1306db4619e7f39661cefcb28842f8cd4b73e29d))
+
+
+### Features
+
+* add an Eclipse music addon and fix playing its files ([#656](https://github.com/lostb1t/remux/issues/656)) ([73bfd7d](https://github.com/lostb1t/remux/commit/73bfd7dd8dad6b71218f23eebae1c72a88ae7c37))
+* add dashboard server logs viewer ([#652](https://github.com/lostb1t/remux/issues/652)) ([c69b68c](https://github.com/lostb1t/remux/commit/c69b68c298e544589bff0c03dd069b3df6e64bf3))
+* add Remux Web as a second web client with a default-client setting ([7425cf8](https://github.com/lostb1t/remux/commit/7425cf8dbfd8fe92e283a09cdd5cea7a5e42aa74))
+* add watchlist and ignore marks with /Items filters ([e046433](https://github.com/lostb1t/remux/commit/e04643305389dbda7d32c646d305f367cf8ecf4b))
+* save device profiles from session capabilities ([5920911](https://github.com/lostb1t/remux/commit/592091161a650dc8e48cefda0b7d78aba69dcbde))
+
+
+### Performance Improvements
+
+* respect item fields in list responses ([#651](https://github.com/lostb1t/remux/issues/651)) ([51c9a82](https://github.com/lostb1t/remux/commit/51c9a8244191be71edc53419157efc9436019fb2))
+* start the played rollup from the user's play state ([#642](https://github.com/lostb1t/remux/issues/642)) ([3d5bcc1](https://github.com/lostb1t/remux/commit/3d5bcc1c4b117842751dcebf6c823f1052c698e3)), closes [#26](https://github.com/lostb1t/remux/issues/26)
+
+## [0.38.2](https://github.com/lostb1t/remux/compare/v0.38.1...v0.38.2) (2026-10-24)
+
+
+### Bug Fixes
+
+* build Linux binaries on ubuntu-24.04 with baseline x86-64 C flags ([f7ed73b](https://github.com/lostb1t/remux/commit/f7ed73b0140467974997876a2a5c425850fc107d))
+
+## [0.38.1](https://github.com/lostb1t/remux/compare/v0.38.0...v0.38.1) (2026-10-24)
+
+
+### Bug Fixes
+
+* only show studios that match the search term ([#648](https://github.com/lostb1t/remux/issues/648)) ([595e539](https://github.com/lostb1t/remux/commit/595e539a42631b92c66fd6fbe7b819375ae76bc3))
+* rank an 8-bit stream tagged HDR as SDR ([72436b6](https://github.com/lostb1t/remux/commit/72436b6b4c819bab4449f1c489dad65406bd5b36))
+
+# [0.38.0](https://github.com/lostb1t/remux/compare/v0.37.0...v0.38.0) (2026-10-24)
+
+
+### Bug Fixes
+
+* **addons:** merge search results from all search addons ([#629](https://github.com/lostb1t/remux/issues/629)) ([d0042ad](https://github.com/lostb1t/remux/commit/d0042ad9c7a9dc700bd5666a3b1aaccfbdb4b414))
+* apply the user policy to item lookups and playback ([#617](https://github.com/lostb1t/remux/issues/617)) ([12ed17c](https://github.com/lostb1t/remux/commit/12ed17cc1f66419c6c7a059164a4ff82365e4841))
+* find local music stored in Artist and Album folders ([#620](https://github.com/lostb1t/remux/issues/620)) ([78652f4](https://github.com/lostb1t/remux/commit/78652f40c4725db3947cb2ccab08d67357c8509d))
+* honor IsFavorite on /Studios and /Genres ([#612](https://github.com/lostb1t/remux/issues/612)) ([b2fc549](https://github.com/lostb1t/remux/commit/b2fc5496703f8efb75fde23df01367b5185e9bfe))
+* honor Season on show episode queries ([#615](https://github.com/lostb1t/remux/issues/615)) ([c671bda](https://github.com/lostb1t/remux/commit/c671bdad181d60b74697b2e7d784cdcce63c824f))
+* keep an explicit ParentIndexNumber on show episode queries ([4f3a574](https://github.com/lostb1t/remux/commit/4f3a5743e086fe1d5a85b657a9350b0a2826f6f9))
+* keep similar-title pages full under a user's policy ([588f242](https://github.com/lostb1t/remux/commit/588f2423f8e4c29b1fd7f7428241014b921c62d8))
+* let old episodes of continuing series leave the refresh window ([#625](https://github.com/lostb1t/remux/issues/625)) ([46ea296](https://github.com/lostb1t/remux/commit/46ea29686b7e3ebe25f05ca2ace71349e54ec73d))
+* limit /items to 250 results when no limit is given ([c9a1a98](https://github.com/lostb1t/remux/commit/c9a1a983d6903e0ca02ed20313651ca910002ab7))
+* list the user's views on a bare /items request ([ba03f36](https://github.com/lostb1t/remux/commit/ba03f362c9a78c2d1d68242ff29857785247b26a))
+* make the library task descriptions say what each task does ([07dcc1d](https://github.com/lostb1t/remux/commit/07dcc1d8cac7ca742bbfa863a327e58c6d7a8016))
+* notify webhooks when an item is marked played from Streamyfin (fixes [#637](https://github.com/lostb1t/remux/issues/637)) ([#643](https://github.com/lostb1t/remux/issues/643)) ([8d46789](https://github.com/lostb1t/remux/commit/8d46789358778014f600ebfbc9799b59196d542a))
+* **playback:** inherit series original language for episode default audio ([#621](https://github.com/lostb1t/remux/issues/621)) ([919ebf9](https://github.com/lostb1t/remux/commit/919ebf9f883ad0ac21cd75ea130927d6f458ff08))
+* **probe:** don't submit or reuse probes of a different file than the listed release ([#628](https://github.com/lostb1t/remux/issues/628)) ([31c7228](https://github.com/lostb1t/remux/commit/31c722836d2c38faf0f6cf878be91c64562d7bb4))
+* resolve a missing path id once per opendal scan, not once per file ([#632](https://github.com/lostb1t/remux/issues/632)) ([2747bbe](https://github.com/lostb1t/remux/commit/2747bbea3c73759584c3c99c5ec60d15cdd28d33))
+* retry a timed-out addon meta fetch once before failing the item ([#631](https://github.com/lostb1t/remux/issues/631)) ([ede6069](https://github.com/lostb1t/remux/commit/ede60699216190c3e7808b8c41e5a6f0d38583a9))
+* retry remuxdb metrics sync with backoff when the backend is down ([#624](https://github.com/lostb1t/remux/issues/624)) ([0d3fde4](https://github.com/lostb1t/remux/commit/0d3fde47fb3cd64e9d54981de2fac1ecef2d62f6))
+* scan WebDAV paths from their own folder, not the share root ([#627](https://github.com/lostb1t/remux/issues/627)) ([838015f](https://github.com/lostb1t/remux/commit/838015f25c80c5afc73d6b7556a03262b4d98b60))
+* skip addon videos that have no episode number ([#623](https://github.com/lostb1t/remux/issues/623)) ([9e49325](https://github.com/lostb1t/remux/commit/9e493253bd95feb01a34dd4962821ba061105289))
+* stop test servers from importing TMDB catalogs at startup ([a02731e](https://github.com/lostb1t/remux/commit/a02731e5f997f1e0a4d331e0c9d496f4fb796e47))
+* **stream:** treat aiostreams error clips and archives as dead in is_alive ([#622](https://github.com/lostb1t/remux/issues/622)) ([49bf567](https://github.com/lostb1t/remux/commit/49bf5679a384d9d32b8b4bf3ac5d91e9750a86b8))
+* treat an empty addon meta response as no metadata, not an error ([#638](https://github.com/lostb1t/remux/issues/638)) ([0bf911d](https://github.com/lostb1t/remux/commit/0bf911d0d301128f1e00a9d1646a33078728deae))
+
+
+### Features
+
+* **sdks:** add playback, episodes and URL helpers for the web client ([8760ab1](https://github.com/lostb1t/remux/commit/8760ab14d0e731bd99acbeafcebdbde359777952))
+* **tasks:** add Refresh Catalogs and Refresh File Indexes tasks ([#630](https://github.com/lostb1t/remux/issues/630)) ([4e15204](https://github.com/lostb1t/remux/commit/4e15204011c290067c1d8f90db51e13e288a5153))
+
+
+### Performance Improvements
+
+* back off nightly refresh for dormant series and movies ([#626](https://github.com/lostb1t/remux/issues/626)) ([5d78bec](https://github.com/lostb1t/remux/commit/5d78becd3b25540b1f8e91d287cc002489d6c33d))
+* check relation kinds by primary key when replacing an item's people ([#641](https://github.com/lostb1t/remux/issues/641)) ([160c1d6](https://github.com/lostb1t/remux/commit/160c1d6d56d2c5eb62e010501ca57fb7e9bab073))
+* look up a folder's indexed rows by path range instead of scanning a bucket ([4f5fcb3](https://github.com/lostb1t/remux/commit/4f5fcb378bd652ad58577c27c0f689cf466e1d9a))
+* seek the relation index for person and studio filters ([#640](https://github.com/lostb1t/remux/issues/640)) ([d229677](https://github.com/lostb1t/remux/commit/d229677078c5bc3b73e5b6277b274f6076429fe1))
+* skip unchanged top-level folders when rescanning WebDAV ([#633](https://github.com/lostb1t/remux/issues/633)) ([3e3e5ac](https://github.com/lostb1t/remux/commit/3e3e5acfee157f1474bbac61ed44202cdc810af6))
+* sync RemuxDB metrics in daily and weekly tiers ([#634](https://github.com/lostb1t/remux/issues/634)) ([2386df0](https://github.com/lostb1t/remux/commit/2386df09bc2c022230b95c315e49f4584e572e1d))
+
+# [0.37.0](https://github.com/lostb1t/remux/compare/v0.36.1...v0.37.0) (2026-10-17)
+
+
+### Bug Fixes
+
+* find subtitles for the exact release being played ([#609](https://github.com/lostb1t/remux/issues/609)) ([fbac093](https://github.com/lostb1t/remux/commit/fbac0930e92b0247002974404d1c5eb66bbe8fab))
+* let user addons provide catalogs (fixes [#595](https://github.com/lostb1t/remux/issues/595)) ([#597](https://github.com/lostb1t/remux/issues/597)) ([76fdcff](https://github.com/lostb1t/remux/commit/76fdcff918e0ba9161b54dac3bd7c14ee0ea8580))
+* make the unreachable manifest test independent of other tests ([bd4bb4c](https://github.com/lostb1t/remux/commit/bd4bb4ced8474f555b50f4f39cfb9b93447f1254))
+* **media:** resolve dedupe winner chains before remapping to avoid uniq_media_relation conflicts ([#603](https://github.com/lostb1t/remux/issues/603)) ([e82d1f8](https://github.com/lostb1t/remux/commit/e82d1f8afb23a4ef694eb4b02c0364375cf2c9c8))
+* play the version PlaybackInfo actually probed ([#602](https://github.com/lostb1t/remux/issues/602)) ([7738b2f](https://github.com/lostb1t/remux/commit/7738b2f9a645c751371b9138344bfd7cd619d708))
+* re-resolve the tmdb id when TMDB returns 404 for it ([#596](https://github.com/lostb1t/remux/issues/596)) ([9071eea](https://github.com/lostb1t/remux/commit/9071eea38d6efd195acc280c001142cf957b8cf9))
+* render mov_text subtitles at the video size when served as ASS (fixes [#599](https://github.com/lostb1t/remux/issues/599)) ([6ff664d](https://github.com/lostb1t/remux/commit/6ff664dbe4aa1c9ee074ef6206f74aa87d39a872))
+* restore collection selection in smart collections and split out collection filters ([#601](https://github.com/lostb1t/remux/issues/601)) ([5c97fb4](https://github.com/lostb1t/remux/commit/5c97fb489c43d7592df2c4578a0da0db1142496a))
+* show episodes' own rating instead of the weighted one (fixes [#611](https://github.com/lostb1t/remux/issues/611)) ([cdc2e52](https://github.com/lostb1t/remux/commit/cdc2e521de1290dc2a9134815a20b0ee3fa10cac))
+* show full catalog names in filter chips and widen the filter editor (fixes [#591](https://github.com/lostb1t/remux/issues/591)) ([2a8bd19](https://github.com/lostb1t/remux/commit/2a8bd1942ba5770e99b996014a5f4a0a120816be))
+* show the saved choice in addon dropdowns (fixes [#605](https://github.com/lostb1t/remux/issues/605)) ([44d9ebd](https://github.com/lostb1t/remux/commit/44d9ebd7ec541668a462bd6c03acad86425addc8))
+* stop importing catalogs from user addons (fixes [#595](https://github.com/lostb1t/remux/issues/595)) ([f81ef87](https://github.com/lostb1t/remux/commit/f81ef872b03933ff2720b69119238dd886068e09))
+
+
+### Features
+
+* add subtitle, bitrate and cached filters to stream groups (fixes [#594](https://github.com/lostb1t/remux/issues/594), fixes [#541](https://github.com/lostb1t/remux/issues/541)) ([#600](https://github.com/lostb1t/remux/issues/600)) ([da0540d](https://github.com/lostb1t/remux/commit/da0540d49616fe30b538f4209273e80bd44178ac))
+
+
+### Reverts
+
+* let user addons provide catalogs ([#597](https://github.com/lostb1t/remux/issues/597)) ([55f679d](https://github.com/lostb1t/remux/commit/55f679dca5e64d4661f9e8e95b92c79cdd617309))
+
+## [0.36.1](https://github.com/lostb1t/remux/compare/v0.36.0...v0.36.1) (2026-10-06)
+
+
+### Bug Fixes
+
+* stop collection policy filter from emptying content and library views ([740c1e1](https://github.com/lostb1t/remux/commit/740c1e195e779bac112ed759802bfd6c2d58d357))
+* stop passing an HLS-only option to progressive HTTP inputs ([192ba70](https://github.com/lostb1t/remux/commit/192ba70c5e2ac5162e35083b4f08153c156cb0e3))
+
+# [0.36.0](https://github.com/lostb1t/remux/compare/v0.35.1...v0.36.0) (2026-10-06)
+
+
+### Bug Fixes
+
+* chunk get_by_filter's per-record lookups under SQLite's variable limit ([#570](https://github.com/lostb1t/remux/issues/570)) ([d79d6f8](https://github.com/lostb1t/remux/commit/d79d6f8a6661345e2085f5fb0df1ffbeba5a260b))
+* constrain NVENC H.264 output to 8-bit pixels ([#581](https://github.com/lostb1t/remux/issues/581)) ([f34c8d8](https://github.com/lostb1t/remux/commit/f34c8d84f835c41d847ebee11b374b860fd5d64a))
+* detect extensionless HLS relay playlists again ([eb96fec](https://github.com/lostb1t/remux/commit/eb96fec50e5529687208c9e3f073adecb40f4785))
+* honor transcoding and remuxing settings during playback ([#578](https://github.com/lostb1t/remux/issues/578)) ([a024179](https://github.com/lostb1t/remux/commit/a02417969100fecbefa5df6cda1d282d2b4a0986))
+* keep addon settings available when manifests stall ([#540](https://github.com/lostb1t/remux/issues/540)) ([a392ccc](https://github.com/lostb1t/remux/commit/a392ccc8a7120becdc422c9edc0fb1a086998aa1))
+* keep drag-and-drop order stable and add new items at the top ([#583](https://github.com/lostb1t/remux/issues/583)) ([576c3a0](https://github.com/lostb1t/remux/commit/576c3a06c90dd32b9fa6909f097018d8dbce3540))
+* only extract subtitles from remote sources when allowed ([#565](https://github.com/lostb1t/remux/issues/565)) ([7c2fe31](https://github.com/lostb1t/remux/commit/7c2fe31f182137ea68bc06ebe6113bf9eff9e9a1))
+* pin the right addon video when TMDB and IMDb number episodes differently ([#576](https://github.com/lostb1t/remux/issues/576)) ([2ad6675](https://github.com/lostb1t/remux/commit/2ad6675f12090b771c57e65692a268bc32a2eef7))
+* put the 'No streams available' text back in the no-streams video ([888a18d](https://github.com/lostb1t/remux/commit/888a18db504f670fec119ec6941dfbf68477c406))
+* stop sending addons requests their manifest rules out (fixes [#575](https://github.com/lostb1t/remux/issues/575)) ([#582](https://github.com/lostb1t/remux/issues/582)) ([78525e4](https://github.com/lostb1t/remux/commit/78525e4c59c70145c0fa1499197b0141e88f8a8c))
+* use a library's default sort for recently added rows ([#585](https://github.com/lostb1t/remux/issues/585)) ([9f34d07](https://github.com/lostb1t/remux/commit/9f34d07ed1361d0f42b78dec5ecabc0996c60db0))
+
+
+### Features
+
+* add a per-addon setting to enable subtitle extraction for OpenDAL sources ([#580](https://github.com/lostb1t/remux/issues/580)) ([fee7275](https://github.com/lostb1t/remux/commit/fee7275e5610a0e1df5926f449aa9d7f42758b58))
+* confirm before deleting a user in the dashboard ([a4e8d51](https://github.com/lostb1t/remux/commit/a4e8d51696ed50eaecce284e95329ebae9894589))
+* probe local and WebDAV files when scanning ([#584](https://github.com/lostb1t/remux/issues/584)) ([fa1c4d9](https://github.com/lostb1t/remux/commit/fa1c4d917c11deae8edf516284242ca568bdbb85))
+* support Stremio live TV catalogs ([#494](https://github.com/lostb1t/remux/issues/494)) ([81cb27a](https://github.com/lostb1t/remux/commit/81cb27a6b3fced00f83cb5eb800c12ef0795fb31))
+
+## [0.35.1](https://github.com/lostb1t/remux/compare/v0.35.0...v0.35.1) (2026-09-30)
+
+
+### Bug Fixes
+
+* look up and submit RemuxDB episode probes by series id ([df73566](https://github.com/lostb1t/remux/commit/df735664540f0a157c5949e543aa563cbed7fe6e))
+
+# [0.35.0](https://github.com/lostb1t/remux/compare/v0.34.0...v0.35.0) (2026-09-29)
+
+
+### Bug Fixes
+
+* accept case-insensitive boolean query values (fixes [#564](https://github.com/lostb1t/remux/issues/564)) ([f50c400](https://github.com/lostb1t/remux/commit/f50c4008f0ba1b1faecd4ef68faa1c944cf1a747))
+* don't lose an item's People when POST /Items/{id} fails or is dropped ([#555](https://github.com/lostb1t/remux/issues/555)) ([0ee9795](https://github.com/lostb1t/remux/commit/0ee9795425fba860a587d4907aca471550cf3505))
+* give VAAPI real GPU decode so HDR tone mapping doesn't lose color depth ([#562](https://github.com/lostb1t/remux/issues/562)) ([9903c26](https://github.com/lostb1t/remux/commit/9903c2611e3da229ba5973d2c814d81928993b63))
+* honor manual collection order for Default sort ([#538](https://github.com/lostb1t/remux/issues/538)) ([37feb3e](https://github.com/lostb1t/remux/commit/37feb3e1cd55c36b742325d79f1f2c344eaacb25))
+* honor PlaybackInfo bitrate and other fields sent as query params, not just body ([fa88d2e](https://github.com/lostb1t/remux/commit/fa88d2ed4d3a76d6e1a76ed29817b5d0d2a72312))
+* index the DateCreated sort so /items/latest stops scanning media ([#553](https://github.com/lostb1t/remux/issues/553)) ([7621923](https://github.com/lostb1t/remux/commit/762192373a9c4a3fa5bacb04d639348127369a9b))
+* only retry missing digital dates for movies in get_refreshable ([#572](https://github.com/lostb1t/remux/issues/572)) ([7973206](https://github.com/lostb1t/remux/commit/79732068a7d8b779cf82b31de66a1581414dfa31))
+* populate item counts on genres and music genres ([#567](https://github.com/lostb1t/remux/issues/567)) ([05a17c7](https://github.com/lostb1t/remux/commit/05a17c75ca4d07d439916fba9201f769abe364ac))
+* preserve Cast-locked Person relations on metadata refresh ([#547](https://github.com/lostb1t/remux/issues/547)) ([45a2ca2](https://github.com/lostb1t/remux/commit/45a2ca2cf2727ce04750c83019c346c980dfed1f))
+* resolve playback fallbacks and select subtitles consistently ([#549](https://github.com/lostb1t/remux/issues/549)) ([d81e177](https://github.com/lostb1t/remux/commit/d81e177434461229110a82f506ebae18ce46501f))
+* speed up filtering items by genre ([#568](https://github.com/lostb1t/remux/issues/568)) ([1d6908b](https://github.com/lostb1t/remux/commit/1d6908b513d4e0e6098e206f7433b8bad5d4f3f8))
+* stop exposing provider stream URLs and credentials to non-admin clients (fixes [#557](https://github.com/lostb1t/remux/issues/557)) ([a430ea8](https://github.com/lostb1t/remux/commit/a430ea8d8bffc36a459c14c89e3ce7918cfa72ed))
+* stop importcatalog from overwriting existing items with catalog stubs ([#554](https://github.com/lostb1t/remux/issues/554)) ([ebd0669](https://github.com/lostb1t/remux/commit/ebd06692296f6ae1c1689c42f989d2c4d4aad71f))
+* stop the RemuxDB metrics sync from wiping certification ([c3bf033](https://github.com/lostb1t/remux/commit/c3bf0337acc80dcbee8a10a6dea172bcac4c8a89))
+* throttle HEVC-copy sessions the same as H.264 ones ([#569](https://github.com/lostb1t/remux/issues/569)) ([9d9765c](https://github.com/lostb1t/remux/commit/9d9765cc97301951ff226ad08b30371adbe0cdde))
+* **yt-dlp:** keep every audio format and offer the best first ([#546](https://github.com/lostb1t/remux/issues/546)) ([816aacb](https://github.com/lostb1t/remux/commit/816aacb935af72e4f5d920a245030e3dbac3f794))
+
+
+### Features
+
+* learn 4K playback capability per device ([#571](https://github.com/lostb1t/remux/issues/571)) ([bd749cb](https://github.com/lostb1t/remux/commit/bd749cb264808595285fe3a9f44dd1f481a78ef2))
+* upgrade jellyfin-web to v12.1 with ElegantFin support ([#534](https://github.com/lostb1t/remux/issues/534)) ([e72bddd](https://github.com/lostb1t/remux/commit/e72bddddf83cf3c1807a341cdb88476ba6840b08))
+
+# [0.34.0](https://github.com/lostb1t/remux/compare/v0.33.0...v0.34.0) (2026-09-24)
+
+
+### Bug Fixes
+
+* correct local search ordering and pagination ([c6db3b5](https://github.com/lostb1t/remux/commit/c6db3b567de3b5c1ac74730ec13e4c63e239baed))
+* create collections via Jellyfin API ([#519](https://github.com/lostb1t/remux/issues/519)) ([5c907e8](https://github.com/lostb1t/remux/commit/5c907e8c3edacae188fa114563d75f060f000321))
+* **dashboard:** clarify direct play proxy bypass ([8983020](https://github.com/lostb1t/remux/commit/89830204707178a8b19a434f3baacbca988b8078))
+* exclude episodes from search (fixes [#517](https://github.com/lostb1t/remux/issues/517)) ([d4bd171](https://github.com/lostb1t/remux/commit/d4bd171584d72da8fa4f04e3deae61ad271f3e11))
+* **ffmpeg:** avoid reconnecting at EOF ([a19af1b](https://github.com/lostb1t/remux/commit/a19af1b9ac7743c87db1bece361b966988b13c10))
+* honor device profile conditions (fixes [#521](https://github.com/lostb1t/remux/issues/521)) ([#524](https://github.com/lostb1t/remux/issues/524)) ([ab396ec](https://github.com/lostb1t/remux/commit/ab396ec12215d6b1ce821fdb22910a907a471f50))
+* keep HDR transcodes GPU-resident when burning in image subtitles on QSV ([#522](https://github.com/lostb1t/remux/issues/522)) ([a917aca](https://github.com/lostb1t/remux/commit/a917aca2cd1509c505168b620b9396c27f4b3723))
+* name season 0 Specials and respect a locked season name on refresh (fixes [#499](https://github.com/lostb1t/remux/issues/499)) ([0e6f212](https://github.com/lostb1t/remux/commit/0e6f2120f8d157c13ac9077f6ba41fd361464acf))
+* never submit filename-guessed probe data to remuxdb ([351344a](https://github.com/lostb1t/remux/commit/351344a2318fc4cdef38257b76ac6ac5a5347046))
+* preserve movie titles with spelled-out parts ([5f89c55](https://github.com/lostb1t/remux/commit/5f89c55e8d12c9247996bcb03eca3476ed9d445b))
+* preserve playback position after session eviction ([#532](https://github.com/lostb1t/remux/issues/532)) ([da012b7](https://github.com/lostb1t/remux/commit/da012b7c9285117f13493a0cfb8c0b2bc344993e))
+* **shows:** speed up upcoming episode queries ([eb1790a](https://github.com/lostb1t/remux/commit/eb1790a460c1ad4052da4ffa2d76bea84ac0d1b2))
+* stop stamping /shows/upcoming test fixtures at midnight ([63416d7](https://github.com/lostb1t/remux/commit/63416d7a758a9ed1477d7da215627266a1a038a3))
+* stop the default startup library refresh from racing the items benchmark's fixture seeding ([c31516e](https://github.com/lostb1t/remux/commit/c31516ed7d26dfbbbd68c3b4b428b7c49d65261d))
+
+
+### Features
+
+* **collections:** add provider background colors ([#527](https://github.com/lostb1t/remux/issues/527)) ([4c53a85](https://github.com/lostb1t/remux/commit/4c53a8579a5e0c02a5905b93454b84022a22d14c))
+* **dashboard:** add stremio addon configure links ([df8e753](https://github.com/lostb1t/remux/commit/df8e753cb4779dec3bfae75b9ec4d62b2204e43f))
+* **dashboard:** unify streaming settings save ([c49d508](https://github.com/lostb1t/remux/commit/c49d5089dad96ee4a89de150db0d7e394a2fedc8))
+* **dashboard:** use icon for addon configuration ([193e1a0](https://github.com/lostb1t/remux/commit/193e1a08578263a747f51634ea997323fea8898b))
+* **images:** refine collection artwork layouts ([b06be42](https://github.com/lostb1t/remux/commit/b06be42d422fa4ba1b1c5e02d7f55179cd6a42d7))
+* improve media source sorting across quality, HDR, bitrate, and cache status ([#544](https://github.com/lostb1t/remux/issues/544)) ([1e56cf2](https://github.com/lostb1t/remux/commit/1e56cf253a1a4c94274b5016645e758458c1f171))
+* make IPTV channels and EPG programs searchable, always locally (fixes [#474](https://github.com/lostb1t/remux/issues/474)) ([838234f](https://github.com/lostb1t/remux/commit/838234f6fa57e5fe1e3a92b7d4b9567696b7b546))
+* sort stream versions by device capability, quality, and release source ([#515](https://github.com/lostb1t/remux/issues/515)) ([6f56d92](https://github.com/lostb1t/remux/commit/6f56d9221d90bec5ac93b58b4e996b1b016e6c3b))
+
+# [0.33.0](https://github.com/lostb1t/remux/compare/v0.32.0...v0.33.0) (2026-09-19)
+
+
+### Bug Fixes
+
+* **desktop:** actually apply HOST and PORT settings ([#506](https://github.com/lostb1t/remux/issues/506)) ([ea7c98f](https://github.com/lostb1t/remux/commit/ea7c98f17b05e4a8f9832f2b5934b92e8a4dee89))
+* downgrade leftover RefreshLibrary batch log and lower meta_concurrency default to 14 ([012b4da](https://github.com/lostb1t/remux/commit/012b4dab7021eeb8ac49ff96fb1601bd3c043f14))
+* make RefreshLibrary progress reflect real work and stop endless refresh of items with no digital date ([#513](https://github.com/lostb1t/remux/issues/513)) ([6a85197](https://github.com/lostb1t/remux/commit/6a851975cc16901dc6350c82d028c7e5087ba6d6))
+* merge duplicate root media rows that collide on disjoint external ids ([660cc2f](https://github.com/lostb1t/remux/commit/660cc2f98bc7a082076cbb2afb3e224c916607b3))
+* **ratings:** stop dropping critic ratings that RemuxDB only lists as a source ([#507](https://github.com/lostb1t/remux/issues/507)) ([7fa739c](https://github.com/lostb1t/remux/commit/7fa739c7e95138cc0162cc7fa6e45908de8d6290))
+* set LastPlayedDate on playback start (fixes [#512](https://github.com/lostb1t/remux/issues/512)) ([676f9f2](https://github.com/lostb1t/remux/commit/676f9f211cdf5d4f8b17bff1124dde4df4b82dcf))
+* stop collection Backdrop deriving from Primary, alias Thumb to it instead, and disable image resizing (fixes [#435](https://github.com/lostb1t/remux/issues/435)) ([22b42a4](https://github.com/lostb1t/remux/commit/22b42a477303331f530be758303ad7f6ee88b0a4))
+* **streams:** improve dashboard page styling ([#502](https://github.com/lostb1t/remux/issues/502)) ([acae6fa](https://github.com/lostb1t/remux/commit/acae6fae6ee4f592489fb67a86889c4502c9063a))
+
+
+### Features
+
+* add Jellyfin's UserData sync endpoint ([#504](https://github.com/lostb1t/remux/issues/504)) ([de4a5da](https://github.com/lostb1t/remux/commit/de4a5dacb573cc54db071c97ee29ba81943ab00a))
+* **config:** make the bind address configurable ([#505](https://github.com/lostb1t/remux/issues/505)) ([954dde4](https://github.com/lostb1t/remux/commit/954dde4f5e66b669b66d97c32561b20db94126a6))
+* filter stream groups by addon (fixes [#508](https://github.com/lostb1t/remux/issues/508)) ([#511](https://github.com/lostb1t/remux/issues/511)) ([864c047](https://github.com/lostb1t/remux/commit/864c04702526a4a110106a6ad663287af803f7ec))
+
+
+### Performance Improvements
+
+* reduce memory use and stuck errors during library refresh ([#500](https://github.com/lostb1t/remux/issues/500)) ([480433e](https://github.com/lostb1t/remux/commit/480433ebde23515e195de40987c36b1a077fc72a))
+* share 429 cooldowns and cap addon fetch timeouts ([#501](https://github.com/lostb1t/remux/issues/501)) ([48e8a88](https://github.com/lostb1t/remux/commit/48e8a88bc2f3266b37e56c6c743ee2ab1f38652d))
+* stop RefreshPopularity from fully hydrating every media row ([d8dfe06](https://github.com/lostb1t/remux/commit/d8dfe06e0d5607e479bb8e844fa1bb6f9ed5a11a))
+* trace, diagnose, and fix RefreshLibrary slowness ([#509](https://github.com/lostb1t/remux/issues/509)) ([8d5fe85](https://github.com/lostb1t/remux/commit/8d5fe85a01e0a9f25fdc39b0949ac081b9fe5aad))
+
 # [0.32.0](https://github.com/lostb1t/remux/compare/v0.31.0...v0.32.0) (2026-09-16)
 
 

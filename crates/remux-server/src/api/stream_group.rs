@@ -149,7 +149,7 @@ pub async fn delete_stream_group(
 }
 
 #[derive(Debug, Deserialize)]
-struct PreviewQuery {
+pub struct PreviewQuery {
     imdb_id: String,
 }
 
@@ -218,10 +218,11 @@ pub async fn stream_group_preview(
                 s.stream_info
                     .as_ref()
                     .map_or(false, |info| {
-                        group.match_outcome(
+                        group.match_outcome_with_runtime(
                             info,
                             s.probe_data
                                 .as_ref(),
+                            s.runtime,
                         ) == MatchOutcome::Match
                     })
             })

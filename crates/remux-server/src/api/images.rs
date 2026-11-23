@@ -7,6 +7,7 @@ use axum::{
 use axum_extra::extract::Query;
 use remux_macros::{delete, get, post};
 use serde::Deserialize;
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
@@ -93,6 +94,25 @@ async fn items_images_inner(
             (b, ct, url.clone(), true)
         } else {
             let key = id.to_string();
+            // A picked group's version id is no row of its own: serve its title's.
+            let id = match db::Media::get_by_id(
+                &state
+                    .ctx
+                    .db,
+                &id,
+            )
+            .await?
+            {
+                Some(_) => id,
+                None => crate::services::VersionId::decode(
+                    &state
+                        .ctx
+                        .db,
+                    id,
+                )
+                .await
+                .map_or(id, |v| v.owner),
+            };
             if let Some(media) = db::Media::get_by_id(
                 &state
                     .ctx
@@ -105,13 +125,61 @@ async fn items_images_inner(
                     .to_string()
                     .parse()
                     .unwrap_or(ImageKind::Primary);
+                // A picked version comes back as an item with its own id but
+                // the owner's image tags (see `item_for_user`), and a version
+                // has no artwork of its own. A tag is the image row's id, so it
+                // finds the owner's image without a user; a stream group is
+                // shared between titles and has no other way to its owner.
+                let media = if matches!(
+                    media.kind,
+                    db::MediaKind::Stream | db::MediaKind::StreamGroup
+                ) && media
+                    .images
+                    .get(kind)
+                    .is_none()
+                {
+                    let tagged = match q
+                        .tag
+                        .as_deref()
+                        .and_then(|t| Uuid::parse_str(t).ok())
+                    {
+                        Some(tag) => db::MediaImage::get_by_id(
+                            &state
+                                .ctx
+                                .db,
+                            &tag,
+                        )
+                        .await?
+                        .map(|img| img.media_id),
+                        None => None,
+                    };
+                    let owner = match tagged.or(media.parent_id) {
+                        Some(owner) => {
+                            db::Media::get_by_id(
+                                &state
+                                    .ctx
+                                    .db,
+                                &owner,
+                            )
+                            .await?
+                        }
+                        None => None,
+                    };
+                    owner.unwrap_or(media)
+                } else {
+                    media
+                };
                 let is_collection = matches!(media.kind, db::MediaKind::Collection);
                 // Thumb falls back to a synthesized Backdrop+Logo composite
                 // (below) when a Backdrop exists; only falls back to Primary
                 // outright when there's no Backdrop to synthesize from either.
-                // Collection artwork is generated and stored as Primary, but
-                // clients also request it as a wide Backdrop. Use the generated
-                // rendition when a collection has no dedicated backdrop.
+                // Collections have no dedicated Thumb of their own — Thumb is
+                // just the generated Primary artwork (same image, same tag;
+                // see `ImageTags` in api/models.rs). Backdrop, unlike Thumb, is
+                // NOT derived from Primary: a collection's backdrop must be a
+                // real, separately-uploaded image (typically textless) or none
+                // at all — it must never silently alias the text-overlaid
+                // Primary artwork.
                 let img_row = media
                     .images
                     .get(kind)
@@ -131,7 +199,7 @@ async fn items_images_inner(
                         }
                     })
                     .or_else(|| {
-                        if kind == ImageKind::Backdrop && is_collection {
+                        if kind == ImageKind::Thumb && is_collection {
                             media
                                 .images
                                 .get(ImageKind::Primary)
@@ -140,27 +208,63 @@ async fn items_images_inner(
                         }
                     });
 
-                if let Some(img) = img_row {
-                    let source_key = img
-                        .id
-                        .to_string();
-                    if img
-                        .path
-                        .starts_with('/')
-                    {
-                        let path = std::path::PathBuf::from(&img.path);
-                        let (b, ct) = ImageService::serve_local(&path)
-                            .await
-                            .context_not_found("image file not found")?;
-                        (b, ct.to_string(), source_key, false)
-                    } else {
-                        // Always proxy external URLs rather than redirecting — some clients
-                        // (e.g. Infuse) do not follow redirects for image requests.
-                        let (b, ct) = fetch_upstream(&img.path)
-                            .await
-                            .context_not_found("image fetch failed")?;
-                        (b, ct, source_key, true)
+                // A collection's Primary/Thumb can always be regenerated on
+                // demand (see the `library_image` branch below) — so for a
+                // collection, a DB row whose file has since gone missing (or
+                // whose remote URL no longer resolves) should fall through to
+                // regenerating it instead of 404ing outright, same as having no
+                // row at all. Backdrop is deliberately excluded: it must be a
+                // real, separately-uploaded image or nothing — never silently
+                // substituted with the (text-overlaid) generated artwork.
+                let can_regenerate = is_collection
+                    && matches!(
+                        image_type,
+                        api::ImageType::Primary | api::ImageType::Thumb
+                    );
+                let served_from_row = match img_row {
+                    Some(img) => {
+                        let source_key = img
+                            .id
+                            .to_string();
+                        if img
+                            .path
+                            .starts_with('/')
+                        {
+                            let path = std::path::PathBuf::from(&img.path);
+                            match ImageService::serve_local(&path).await {
+                                Ok((b, ct)) => {
+                                    Some((b, ct.to_string(), source_key, false))
+                                }
+                                Err(e) if can_regenerate => {
+                                    warn!(id = %id, error = %e, "stored collection image file missing, regenerating");
+                                    None
+                                }
+                                Err(e) => {
+                                    return Err(e)
+                                        .context_not_found("image file not found");
+                                }
+                            }
+                        } else {
+                            // Always proxy external URLs rather than redirecting — some clients
+                            // (e.g. Infuse) do not follow redirects for image requests.
+                            match fetch_upstream(&img.path).await {
+                                Ok((b, ct)) => Some((b, ct, source_key, true)),
+                                Err(e) if can_regenerate => {
+                                    warn!(id = %id, error = %e, "stored collection image fetch failed, regenerating");
+                                    None
+                                }
+                                Err(e) => {
+                                    return Err(e)
+                                        .context_not_found("image fetch failed");
+                                }
+                            }
+                        }
                     }
+                    None => None,
+                };
+
+                if let Some(t) = served_from_row {
+                    t
                 } else if kind == ImageKind::Thumb
                     && !is_collection
                     && let Some(backdrop) = media
@@ -187,13 +291,7 @@ async fn items_images_inner(
                     .await
                     .context_internal("thumb generation failed")?;
                     (bytes, "image/jpeg".to_string(), cache_key, false)
-                } else if matches!(
-                    image_type,
-                    api::ImageType::Primary
-                        | api::ImageType::Thumb
-                        | api::ImageType::Backdrop
-                ) && is_collection
-                {
+                } else if can_regenerate {
                     let b = ImageService::library_image(
                         &state
                             .ctx
@@ -535,7 +633,7 @@ async fn upload_item_image_inner(
 #[post("/items/{id}/images/{image_type}")]
 pub async fn upload_item_image(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
+    _session: auth::AdminSession,
     Path((id, image_type)): Path<(Uuid, String)>,
     image: api::image::JellyfinImage,
 ) -> Result<impl IntoResponse> {
@@ -545,7 +643,7 @@ pub async fn upload_item_image(
 #[post("/items/{id}/images/{image_type}/{index}")]
 pub async fn upload_item_image_indexed(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
+    _session: auth::AdminSession,
     Path((id, image_type, _index)): Path<(Uuid, String, usize)>,
     image: api::image::JellyfinImage,
 ) -> Result<impl IntoResponse> {
@@ -613,7 +711,7 @@ async fn delete_item_image_inner(
 #[delete("/items/{id}/images/{image_type}")]
 pub async fn delete_item_image(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
+    _session: auth::AdminSession,
     Path((id, image_type)): Path<(Uuid, String)>,
 ) -> Result<impl IntoResponse> {
     delete_item_image_inner(state, id, parse_image_kind(&image_type)).await
@@ -622,7 +720,7 @@ pub async fn delete_item_image(
 #[delete("/items/{id}/images/{image_type}/{index}")]
 pub async fn delete_item_image_indexed(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
+    _session: auth::AdminSession,
     Path((id, image_type, _index)): Path<(Uuid, String, usize)>,
 ) -> Result<impl IntoResponse> {
     delete_item_image_inner(state, id, parse_image_kind(&image_type)).await
@@ -676,4 +774,96 @@ fn parse_image_kind(s: &str) -> ImageKind {
                 .unwrap_or(ImageKind::Primary)
         })
         .unwrap_or(ImageKind::Primary)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        db,
+        integration_test::{AUTH_HEADER, auth_header_with_token, authenticated_server},
+    };
+    use axum::http::{HeaderValue, StatusCode, header::AUTHORIZATION};
+    use serde_json::json;
+
+    /// As in Jellyfin (`RequiresElevation`), only admins change an item's
+    /// artwork; any user could replace or delete posters before.
+    #[tokio::test]
+    async fn only_admins_change_item_artwork() {
+        let (server, guard, admin_token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let admin = auth_header_with_token(&admin_token);
+        let mut movie = db::Media {
+            title: "Movie".into(),
+            kind: db::MediaKind::Movie,
+            external_ids: db::ExternalIds {
+                imdb: Some(
+                    db::NonEmptyString::try_new("tt0000001".to_string()).unwrap(),
+                ),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        movie
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        db::MediaImage::save(
+            &ctx.db,
+            movie.id,
+            db::ImageKind::Primary,
+            "/poster.png",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        server
+            .post("/users/new")
+            .add_header(AUTHORIZATION, HeaderValue::from_str(&admin).unwrap())
+            .json(&json!({"Name": "viewer", "Password": "viewer"}))
+            .await
+            .assert_status_ok();
+        let viewer: remux_sdks::remux::AuthenticationInfo = server
+            .post("/users/authenticatebyname")
+            .add_header(AUTHORIZATION, HeaderValue::from_static(AUTH_HEADER))
+            .json(&json!({"Username": "viewer", "Pw": "viewer"}))
+            .await
+            .json();
+        let viewer = auth_header_with_token(
+            viewer
+                .access_token
+                .as_deref()
+                .unwrap(),
+        );
+
+        let path = format!("/items/{}/images/primary", movie.id);
+        server
+            .delete(&path)
+            .add_header(AUTHORIZATION, HeaderValue::from_str(&viewer).unwrap())
+            .expect_failure()
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+        server
+            .post(&path)
+            .add_header(AUTHORIZATION, HeaderValue::from_str(&viewer).unwrap())
+            .text("aGVsbG8=")
+            .expect_failure()
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+        assert!(
+            db::MediaImage::get_for_media(&ctx.db, &movie.id)
+                .await
+                .unwrap()
+                .get(db::ImageKind::Primary)
+                .is_some(),
+            "the poster is untouched"
+        );
+
+        server
+            .delete(&path)
+            .add_header(AUTHORIZATION, HeaderValue::from_str(&admin).unwrap())
+            .await
+            .assert_status_success();
+    }
 }

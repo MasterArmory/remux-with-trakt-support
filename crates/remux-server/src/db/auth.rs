@@ -1,39 +1,12 @@
-use axum::response::Html;
-use reqwest;
-
-use crate::{IntoApiError, OptionExt, ResultExt};
-use anyhow::{Context, Result, anyhow};
-use async_trait::async_trait;
-use axum::{
-    Json, Router, ServiceExt,
-    body::Body,
-    extract::{FromRequestParts, Request},
-    http::{StatusCode, request::Parts},
-    middleware,
-    middleware::Next,
-    response::{IntoResponse, Redirect, Response},
-    routing::{get, post},
-};
-use axum_anyhow::{ApiError, ApiResult, on_error, set_expose_errors};
+use crate::{IntoApiError, OptionExt};
+use anyhow::{Result, anyhow};
+use axum::{extract::FromRequestParts, http::request::Parts};
+use axum_anyhow::ApiError;
 use chrono::{Duration, Utc, prelude::*};
-use config::{self, Config};
-use futures::future::BoxFuture;
-use futures_util::StreamExt;
-use http::Uri;
-use reqwest::header::LOCATION;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
-use std::{self, collections::HashMap, env, fs, path::Path, sync::Arc};
-use timed;
-use tower::{Layer, util::MapRequestLayer};
-use tower_http::{
-    cors::{Any, CorsLayer},
-    services::ServeDir,
-};
-use tracing::{self, debug, instrument, warn};
-use tracing_log::LogTracer;
-use tracing_subscriber::{EnvFilter, filter::LevelFilter, fmt, prelude::*};
-use url::Url;
+use std::{self, collections::HashMap};
+use tracing::{self};
 use uuid::Uuid;
 
 use crate::{AppState, common::get_uuid, db};
@@ -49,11 +22,50 @@ pub struct Device {
     pub app_version: String,
     pub last_activity_at: Option<DateTime<Utc>>,
     pub capabilities: Option<sqlx::types::Json<crate::api::ClientCapabilitiesDto>>,
+    pub device_profile: Option<sqlx::types::Json<remux_sdks::remux::DeviceProfile>>,
+    /// `None` until known. Playback fills it in only while it is `None`
+    /// (`mark_4k_capable`); an admin can set either value or clear it.
+    #[serde(skip)]
+    pub is_4k_capable: Option<bool>,
     pub remote_ip: Option<String>,
     pub created_at: Option<DateTime<Utc>>,
 }
 
 impl Device {
+    pub fn four_k_support(&self) -> crate::api::FourKSupport {
+        match self.is_4k_capable {
+            None => crate::api::FourKSupport::Auto,
+            Some(true) => crate::api::FourKSupport::Supported,
+            Some(false) => crate::api::FourKSupport::Unsupported,
+        }
+    }
+
+    /// Set whether this user's device supports 4K. Auto clears it, so
+    /// playback can fill it in again. Returns false when no such device
+    /// exists.
+    pub async fn set_4k_support(
+        db: &SqlitePool,
+        user_id: Uuid,
+        device_id: &str,
+        support: crate::api::FourKSupport,
+    ) -> Result<bool> {
+        let value = match support {
+            crate::api::FourKSupport::Auto => None,
+            crate::api::FourKSupport::Supported => Some(true),
+            crate::api::FourKSupport::Unsupported => Some(false),
+        };
+        let result = sqlx::query(
+            "UPDATE devices SET is_4k_capable = ? \
+             WHERE user_id = ? AND lower(id) = lower(?)",
+        )
+        .bind(value)
+        .bind(user_id)
+        .bind(device_id)
+        .execute(db)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub fn jellyfin_client(&self) -> Box<dyn crate::jellyfin_client::JellyfinClient> {
         crate::jellyfin_client::from_device(self)
     }
@@ -336,14 +348,21 @@ impl Device {
     /// Store client capabilities JSON for this device.
     pub async fn save_capabilities(
         db: &SqlitePool,
+        user_id: Uuid,
         device_id: &str,
         caps: &crate::api::ClientCapabilitiesDto,
     ) -> Result<()> {
-        sqlx::query("UPDATE devices SET capabilities = ? WHERE lower(id) = lower(?)")
-            .bind(sqlx::types::Json(caps))
-            .bind(device_id)
-            .execute(db)
-            .await?;
+        // devices' primary key is (user_id, id) — a client-supplied device id
+        // is not unique across users, so filtering by id alone can update
+        // another user's device row entirely.
+        sqlx::query(
+            "UPDATE devices SET capabilities = ? WHERE user_id = ? AND lower(id) = lower(?)",
+        )
+        .bind(sqlx::types::Json(caps))
+        .bind(user_id)
+        .bind(device_id)
+        .execute(db)
+        .await?;
         Ok(())
     }
 
@@ -354,6 +373,56 @@ impl Device {
             .map(|j| {
                 j.0.clone()
             })
+    }
+
+    /// Store the Jellyfin DeviceProfile for this device (used to sort MediaSources
+    /// by capability on later requests that don't resend the full profile).
+    pub async fn save_device_profile(
+        db: &SqlitePool,
+        user_id: Uuid,
+        device_id: &str,
+        profile: &remux_sdks::remux::DeviceProfile,
+    ) -> Result<()> {
+        // Same reasoning as save_capabilities: devices' primary key is
+        // (user_id, id), so a device id alone can match another user's row.
+        sqlx::query(
+            "UPDATE devices SET device_profile = ? WHERE user_id = ? AND lower(id) = lower(?)",
+        )
+        .bind(sqlx::types::Json(profile))
+        .bind(user_id)
+        .bind(device_id)
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    /// Get the stored DeviceProfile for this device, if present.
+    pub fn parsed_device_profile(&self) -> Option<remux_sdks::remux::DeviceProfile> {
+        self.device_profile
+            .as_ref()
+            .map(|j| {
+                j.0.clone()
+            })
+    }
+
+    /// Record a confirmed 4K playback for this user's device. Only an
+    /// unknown value is filled in, so an admin's choice stands; ordinary
+    /// lower-resolution playback never clears it.
+    pub async fn mark_4k_capable(
+        db: &SqlitePool,
+        user_id: Uuid,
+        device_id: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE devices SET is_4k_capable = 1 \
+             WHERE user_id = ? AND lower(id) = lower(?) \
+             AND is_4k_capable IS NULL",
+        )
+        .bind(user_id)
+        .bind(device_id)
+        .execute(db)
+        .await?;
+        Ok(())
     }
 
     /// Load the user this device belongs to.
@@ -503,6 +572,8 @@ impl FromRequestParts<AppState> for AuthSession {
             app_version: String::new(),
             last_activity_at: None,
             capabilities: None,
+            device_profile: None,
+            is_4k_capable: None,
             remote_ip: None,
             created_at: None,
         };
@@ -517,6 +588,32 @@ impl FromRequestParts<AppState> for AuthSession {
             user,
         })
     }
+}
+
+/// Best-effort user resolution from a device/API-key token, for endpoints
+/// that must stay reachable without a session (e.g. Infuse's direct stream
+/// URL, which carries `ApiKey` but no cookie or `PlaySessionId`) but still
+/// want the caller's identity — for per-user cache scoping — when a valid
+/// token is present. Unlike `AuthSession::from_request_parts`, an invalid or
+/// missing token yields `None` instead of rejecting the request.
+pub async fn resolve_user_id_from_token(db: &SqlitePool, token: &str) -> Option<Uuid> {
+    if let Some(device) = Device::get_by_access_token(db, token)
+        .await
+        .ok()
+        .flatten()
+    {
+        return Some(device.user_id);
+    }
+    db::ApiKey::get_by_token(db, token)
+        .await
+        .ok()
+        .flatten()?;
+    sqlx::query_as::<_, db::User>("SELECT * FROM users WHERE is_admin = 1 LIMIT 1")
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .map(|u| u.id)
 }
 
 /// Extractor that resolves a target `db::User` from the `user_id` path param
@@ -693,7 +790,7 @@ impl FromRequestParts<AppState> for JellyfinAuthHeader {
 
     async fn from_request_parts(
         parts: &mut Parts,
-        state: &AppState,
+        _state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         if let Some(auth) = parts
             .headers
@@ -904,5 +1001,121 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(count, 1);
+    }
+
+    async fn device_with_token(db: &SqlitePool, token: &str) -> Device {
+        Device::get_by_access_token(db, token)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn learning_4k_fills_in_an_unknown_value() {
+        let db = test_db().await;
+        let uid = Uuid::new_v4();
+        insert_device(&db, uid, "token-a").await;
+        let device = device_with_token(&db, "token-a").await;
+        assert_eq!(device.is_4k_capable, None);
+        assert_eq!(device.four_k_support(), crate::api::FourKSupport::Auto);
+
+        Device::mark_4k_capable(&db, uid, &device.id)
+            .await
+            .unwrap();
+        let device = device_with_token(&db, "token-a").await;
+        assert_eq!(device.is_4k_capable, Some(true));
+        assert_eq!(device.four_k_support(), crate::api::FourKSupport::Supported);
+    }
+
+    #[tokio::test]
+    async fn learning_4k_never_overwrites_an_admins_choice() {
+        use crate::api::FourKSupport;
+
+        let db = test_db().await;
+        let uid = Uuid::new_v4();
+        insert_device(&db, uid, "token-a").await;
+        let id = device_with_token(&db, "token-a")
+            .await
+            .id;
+
+        for (choice, stored) in [
+            (FourKSupport::Unsupported, Some(false)),
+            (FourKSupport::Supported, Some(true)),
+        ] {
+            assert!(
+                Device::set_4k_support(&db, uid, &id, choice)
+                    .await
+                    .unwrap()
+            );
+            Device::mark_4k_capable(&db, uid, &id)
+                .await
+                .unwrap();
+            let device = device_with_token(&db, "token-a").await;
+            assert_eq!(device.is_4k_capable, stored);
+            assert_eq!(device.four_k_support(), choice);
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_lets_learning_fill_it_in_again() {
+        use crate::api::FourKSupport;
+
+        let db = test_db().await;
+        let uid = Uuid::new_v4();
+        insert_device(&db, uid, "token-a").await;
+        let id = device_with_token(&db, "token-a")
+            .await
+            .id;
+
+        for choice in [FourKSupport::Unsupported, FourKSupport::Supported] {
+            Device::set_4k_support(&db, uid, &id, choice)
+                .await
+                .unwrap();
+            Device::set_4k_support(&db, uid, &id, FourKSupport::Auto)
+                .await
+                .unwrap();
+            assert_eq!(
+                device_with_token(&db, "token-a")
+                    .await
+                    .is_4k_capable,
+                None
+            );
+            Device::mark_4k_capable(&db, uid, &id)
+                .await
+                .unwrap();
+            assert_eq!(
+                device_with_token(&db, "token-a")
+                    .await
+                    .is_4k_capable,
+                Some(true)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn setting_4k_support_needs_the_owners_id() {
+        let db = test_db().await;
+        let uid = Uuid::new_v4();
+        insert_device(&db, uid, "token-a").await;
+        let id = device_with_token(&db, "token-a")
+            .await
+            .id;
+
+        assert!(
+            !Device::set_4k_support(
+                &db,
+                Uuid::new_v4(),
+                &id,
+                crate::api::FourKSupport::Supported
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            device_with_token(&db, "token-a")
+                .await
+                .is_4k_capable,
+            None
+        );
     }
 }

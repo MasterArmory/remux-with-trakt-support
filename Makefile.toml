@@ -5,6 +5,8 @@ default_to_workspace = false
 CONFIG = "./config"
 DB="db.sqlite"
 SLOW_QUERY_THRESHOLD_MS=700
+JELLYFIN_WEB_TAG="v12.4"
+DX_BIN = { value = "${HOME}/.cargo/bin/dx", condition = { env_not_set = ["DX_BIN"] } }
 
 [tasks.db-prepare]
 command = "cargo"
@@ -18,8 +20,17 @@ args = ["test", "--", "--nocapture"]
 
 [tasks.jellyfin-web-ensure]
 description = "Ensure jellyfin-web is built"
-condition = { files_not_exist = ["./jellyfin-web/dist"] }
-run_task = "jellyfin-web"
+script = '''
+CURRENT=""
+if [ -d "jellyfin-web/.git" ]; then
+  CURRENT=$(git -C jellyfin-web describe --tags --exact-match 2>/dev/null || true)
+fi
+if [ ! -d "jellyfin-web/dist" ] || [ "$CURRENT" != "$JELLYFIN_WEB_TAG" ]; then
+  cargo make jellyfin-web
+else
+  echo "jellyfin-web $JELLYFIN_WEB_TAG already built"
+fi
+'''
 
 
 [tasks.dev]
@@ -33,12 +44,12 @@ watch = { watch = ["${PWD}/crates"] }
 #cwd = "crates/server"
 
 [tasks.dev-serve-dash]
-command = "${HOME}/.cargo/bin/dx"
+command = "${DX_BIN}"
 args = ["serve", "--addr", "0.0.0.0", "--port", "8888"]
 cwd = "crates/remux-dashboard"
 
 [tasks.dev-build-dash]
-command = "${HOME}/.cargo/bin/dx"
+command = "${DX_BIN}"
 args = ["build", "--package", "remux-dashboard"]
 cwd = "crates/remux-dashboard"
 watch = {watch = ["${PWD}/crates/remux-dashboard/src", "${PWD}/crates/remux-dashboard/assets"]}
@@ -57,7 +68,7 @@ args = ["bundle", "--release", "-p", "remux-desktop"]
 
 [tasks.build-desktop-dash]
 description = "Build the dashboard WASM assets required by remux-desktop"
-command = "${HOME}/.cargo/bin/dx"
+command = "${DX_BIN}"
 args = ["build", "--release"]
 cwd = "crates/remux-dashboard"
 
@@ -70,7 +81,6 @@ args = ["buildx", "build", "--network", "host", "-f", "docker/Dockerfile", "-t",
 [tasks.jellyfin-web-checkout]
 description = "Clone jellyfin-web if not already present"
 script = '''
-JELLYFIN_WEB_TAG="v10.11.11"
 if [ ! -d "jellyfin-web" ]; then
   git clone --depth 1 --branch "$JELLYFIN_WEB_TAG" https://github.com/jellyfin/jellyfin-web.git jellyfin-web
 else
@@ -90,7 +100,6 @@ fi
 description = "Install deps and build jellyfin-web"
 cwd = "jellyfin-web"
 script = '''
-echo "engine-strict=false" > .npmrc
 npm install
 npm run build:production
 '''

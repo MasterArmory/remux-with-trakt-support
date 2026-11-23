@@ -1,50 +1,24 @@
 use super::{FilterResult, QueryBuilderExt, Settings};
 use crate::{
-    IntoApiError, OptionExt, ResultExt,
+    IntoApiError, OptionExt,
     api::{ScrollDirection, SortOrder, UpdateUserItemDataDto},
     common::get_uuid,
-    sdks,
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use argon2::{
     Argon2,
     password_hash::{
         PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng,
     },
 };
-use async_trait::async_trait;
-use axum::{
-    Json, Router, ServiceExt,
-    body::Body,
-    extract::{FromRequestParts, Request},
-    http::{StatusCode, request::Parts},
-    middleware,
-    middleware::Next,
-    response::{Html, IntoResponse, Redirect, Response},
-    routing::{get, post},
-};
-use axum_anyhow::{ApiError, ApiResult, on_error, set_expose_errors};
-use chrono::{Duration, Utc, prelude::*};
-use config::{self, Config};
+use axum::{extract::FromRequestParts, http::request::Parts};
+use axum_anyhow::ApiError;
+use chrono::prelude::*;
 use default2;
-use futures::future::BoxFuture;
-use futures_util::StreamExt;
-use http::Uri;
-use reqwest::{self, header::LOCATION};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use sqlx::{Row, SqlitePool};
-use std::{self, collections::HashMap, env, fs, path::Path, sync::Arc};
-use timed;
-use tower::{Layer, util::MapRequestLayer};
-use tower_http::{
-    cors::{Any, CorsLayer},
-    services::ServeDir,
-};
-use tracing::{self, debug, instrument, warn};
-use tracing_log::LogTracer;
-use tracing_subscriber::{EnvFilter, filter::LevelFilter, fmt, prelude::*};
-use url::Url;
+use std::{self, collections::HashMap};
+use tracing::{self, debug, warn};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, sqlx::FromRow)]
@@ -193,7 +167,7 @@ impl User {
     }
 
     pub fn new_with_password(
-        key: String,
+        _key: String,
         username: String,
         password: &str,
         aio_url: Option<String>,
@@ -445,8 +419,38 @@ pub struct UserMediaState {
     pub last_played_at: Option<NaiveDateTime>,
     pub subtitle_idx: Option<i64>,
     pub audio_idx: Option<i64>,
+    /// Two-letter code of the audio language the user last chose here.
+    pub audio_lang: Option<String>,
+    /// `off` or a two-letter code, as [`remux_sdks::remux::RememberedSubtitle`] stores it.
+    pub audio_lang_at: Option<NaiveDateTime>,
+    pub subtitle_lang: Option<String>,
+    pub subtitle_lang_at: Option<NaiveDateTime>,
     /// Set via [`UserMediaState::set_rating`] so it only holds parsed [`UserRating`]s.
     pub rating: Option<f64>,
+    /// Set via [`UserMediaState::set_flag`] so `watchlisted_at` stays in step.
+    pub watchlist: bool,
+    pub ignored: bool,
+    pub watchlisted_at: Option<NaiveDateTime>,
+}
+
+/// Per-user marks on an item that Jellyfin has no concept of, kept next to
+/// `favorite`. Exposed to clients under the `remux` namespace.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    strum::Display,
+    strum::EnumString,
+    Serialize,
+    Deserialize,
+)]
+#[strum(serialize_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum UserFlag {
+    Watchlist,
+    Ignored,
 }
 
 /// A personal rating on Jellyfin's 0-10 scale. Jellyfin stores no `Likes`
@@ -504,7 +508,12 @@ pub struct UserMediaStateFilter {
     pub media_id: Option<Vec<Uuid>>,
     pub played: Option<bool>,
     pub favorite: Option<bool>,
+    pub watchlist: Option<bool>,
+    pub ignored: Option<bool>,
     pub resumable: Option<bool>,
+    /// Jellyfin's `IsLiked`: `true` keeps items rated at or above
+    /// [`UserRating::LIKE_THRESHOLD`], `false` keeps every other item.
+    pub liked: Option<bool>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
 }
@@ -555,6 +564,34 @@ impl UserMediaState {
         .await?;
 
         Ok(row)
+    }
+
+    /// Moves every user's state of `old_id` to the episode `new` it was
+    /// renumbered to, under `new`'s identity: keeping the old one would let
+    /// `remap_orphaned_for` hand it to whatever episode takes the old number.
+    pub async fn move_rows(
+        db: &SqlitePool,
+        old_id: Uuid,
+        new: &super::Media,
+        series_ext: &super::ExternalIds,
+    ) -> Result<()> {
+        let media_raw = new
+            .identity_raw(Some(series_ext))
+            .identity_key();
+        let rows: Vec<Self> =
+            sqlx::query_as("SELECT * FROM user_media_state WHERE media_id = ?")
+                .bind(old_id)
+                .fetch_all(db)
+                .await?;
+        for row in rows {
+            let user_id = row.user_id;
+            let row = Self {
+                media_raw: media_raw.clone(),
+                ..row
+            };
+            Self::merge_rows(db, user_id, row, new.id).await?;
+        }
+        Ok(())
     }
 
     /// Moves `old_row` (currently sitting under some other `media_id`) onto
@@ -612,6 +649,15 @@ impl UserMediaState {
                         .stream_id
                         .or(other.stream_id),
                     favorite: existing.favorite || old_row.favorite,
+                    watchlist: existing.watchlist || old_row.watchlist,
+                    ignored: existing.ignored || old_row.ignored,
+                    watchlisted_at: match (
+                        existing.watchlisted_at,
+                        old_row.watchlisted_at,
+                    ) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    },
                     play_count: existing
                         .play_count
                         .max(old_row.play_count),
@@ -624,6 +670,28 @@ impl UserMediaState {
                         .max(old_row.last_played_at),
                     subtitle_idx: primary.subtitle_idx,
                     audio_idx: primary.audio_idx,
+                    audio_lang: primary
+                        .audio_lang
+                        .clone()
+                        .or_else(|| {
+                            other
+                                .audio_lang
+                                .clone()
+                        }),
+                    audio_lang_at: primary
+                        .audio_lang_at
+                        .or(other.audio_lang_at),
+                    subtitle_lang: primary
+                        .subtitle_lang
+                        .clone()
+                        .or_else(|| {
+                            other
+                                .subtitle_lang
+                                .clone()
+                        }),
+                    subtitle_lang_at: primary
+                        .subtitle_lang_at
+                        .or(other.subtitle_lang_at),
                     rating: primary
                         .rating
                         .or(other.rating),
@@ -645,9 +713,11 @@ impl UserMediaState {
             r#"
             INSERT INTO user_media_state (
                 user_id, media_id, media_raw, stream_id, favorite, play_count,
-                played_at, playback_position, last_played_at, subtitle_idx, audio_idx, rating
+                played_at, playback_position, last_played_at, subtitle_idx, audio_idx, rating,
+                watchlist, ignored, watchlisted_at, audio_lang, audio_lang_at,
+                subtitle_lang, subtitle_lang_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
             ON CONFLICT(user_id, media_id) DO UPDATE SET
                 media_raw = excluded.media_raw,
                 stream_id = excluded.stream_id,
@@ -658,7 +728,14 @@ impl UserMediaState {
                 last_played_at = excluded.last_played_at,
                 subtitle_idx = excluded.subtitle_idx,
                 audio_idx = excluded.audio_idx,
-                rating = excluded.rating
+                rating = excluded.rating,
+                watchlist = excluded.watchlist,
+                ignored = excluded.ignored,
+                watchlisted_at = excluded.watchlisted_at,
+                audio_lang = excluded.audio_lang,
+                audio_lang_at = excluded.audio_lang_at,
+                subtitle_lang = excluded.subtitle_lang,
+                subtitle_lang_at = excluded.subtitle_lang_at
             "#,
         )
         .bind(merged.user_id)
@@ -673,6 +750,13 @@ impl UserMediaState {
         .bind(merged.subtitle_idx)
         .bind(merged.audio_idx)
         .bind(merged.rating)
+        .bind(merged.watchlist)
+        .bind(merged.ignored)
+        .bind(merged.watchlisted_at)
+        .bind(&merged.audio_lang)
+        .bind(merged.audio_lang_at)
+        .bind(&merged.subtitle_lang)
+        .bind(merged.subtitle_lang_at)
         .execute(&mut *tx)
         .await?;
 
@@ -994,7 +1078,7 @@ impl UserMediaState {
     }
 
     /// True when this state records nothing a client could act on: never
-    /// played, no resume point, no favourite, no rating, no remembered
+    /// played, no resume point, no favourite/watchlist/ignore mark, no rating, no remembered
     /// stream/track selection. Such a row is not worth creating.
     pub fn is_blank(&self) -> bool {
         self.play_count == 0
@@ -1003,6 +1087,8 @@ impl UserMediaState {
                 .is_none()
             && self.playback_position == 0
             && !self.favorite
+            && !self.watchlist
+            && !self.ignored
             && self
                 .rating
                 .is_none()
@@ -1016,6 +1102,12 @@ impl UserMediaState {
                 .subtitle_idx
                 .is_none()
             && self
+                .audio_lang
+                .is_none()
+            && self
+                .subtitle_lang
+                .is_none()
+            && self
                 .last_played_at
                 .is_none()
     }
@@ -1026,12 +1118,32 @@ impl UserMediaState {
             .map(|r| r >= UserRating::LIKE_THRESHOLD)
     }
 
+    /// Sets or clears `flag`. A watchlist entry keeps the time it was first
+    /// added, so setting it again does not move it to the front.
+    pub fn set_flag(&mut self, flag: UserFlag, on: bool, now: NaiveDateTime) {
+        match flag {
+            UserFlag::Watchlist => {
+                self.watchlist = on;
+                self.watchlisted_at = if on {
+                    self.watchlisted_at
+                        .or(Some(now))
+                } else {
+                    None
+                };
+            }
+            UserFlag::Ignored => self.ignored = on,
+        }
+    }
+
     /// Persist playback position (and optionally stream-selection preferences)
     /// for a user/media pair.
     ///
     /// * `position_ticks` – current playback position in 100-nanosecond ticks.
     /// * `audio_idx` / `subtitle_idx` – stream selections to remember; pass
     ///   `None` to leave existing values unchanged.
+    /// * `source_id` – the media source those selections were made on. An
+    ///   index means nothing in another release, so a change of source drops
+    ///   the index of the other kind that this report leaves unchanged.
     /// * `runtime_seconds` – when `Some`, the 90 % "mark as watched" threshold
     ///   is applied. Pass `None` for progress updates (no watched-check) and
     ///   `Some(media.runtime)` for stop events.
@@ -1046,12 +1158,28 @@ impl UserMediaState {
         position_ticks: i64,
         audio_idx: Option<i64>,
         subtitle_idx: Option<i64>,
+        source_id: Option<Uuid>,
         runtime_seconds: Option<i64>,
     ) -> Result<bool> {
         let mut ms = Self::get_or_new(db, user, media).await?;
         let position_seconds = position_ticks / 10_000_000;
-        ms.playback_position = position_seconds;
+        // Only what is stored is cleared for live TV. The reported position
+        // still decides completion below, as in Jellyfin's `UpdatePlayState`.
+        ms.playback_position = if media
+            .kind
+            .supports_position_resume()
+        {
+            position_seconds
+        } else {
+            0
+        };
 
+        if (audio_idx.is_some() || subtitle_idx.is_some()) && ms.stream_id != source_id
+        {
+            ms.stream_id = source_id;
+            ms.audio_idx = None;
+            ms.subtitle_idx = None;
+        }
         if let Some(idx) = audio_idx {
             ms.audio_idx = Some(idx);
         }
@@ -1118,6 +1246,106 @@ impl UserMediaState {
         Ok(crossed_played_threshold)
     }
 
+    /// The languages `user_id` last chose, for resolving the default tracks
+    /// of `media_id`: its own row's when it has one, else those of the most
+    /// recently played row that has one. Audio and subtitles each look on
+    /// their own, so a title never chosen subtitles for still follows the
+    /// user's last subtitle choice.
+    pub async fn remembered_languages(
+        db: &SqlitePool,
+        user_id: &Uuid,
+        media_id: &Uuid,
+    ) -> remux_sdks::remux::RememberedLanguages {
+        let audio =
+            Self::remembered_language(db, user_id, media_id, "audio_lang").await;
+        let subtitle =
+            Self::remembered_language(db, user_id, media_id, "subtitle_lang").await;
+        remux_sdks::remux::RememberedLanguages {
+            audio: audio
+                .as_deref()
+                .and_then(remux_sdks::remux::lang_to_two_letter),
+            subtitle: subtitle
+                .as_deref()
+                .and_then(remux_sdks::remux::RememberedSubtitle::parse),
+            indexes_source: None,
+        }
+    }
+
+    /// The remembered audio and subtitle indexes with the media source they
+    /// were picked on. Indexes saved without their source are left out: they
+    /// may come from any release of the title and point at another language
+    /// in this one.
+    pub fn remembered_indexes(&self) -> (Option<i64>, Option<i64>, Option<Uuid>) {
+        match self.stream_id {
+            Some(source) => (self.audio_idx, self.subtitle_idx, Some(source)),
+            None => (None, None, None),
+        }
+    }
+
+    /// `column` is one of this module's own column names, never user input.
+    async fn remembered_language(
+        db: &SqlitePool,
+        user_id: &Uuid,
+        media_id: &Uuid,
+        column: &'static str,
+    ) -> Option<String> {
+        use crate::errors::LogErr;
+        let own: Option<Option<String>> = sqlx::query_scalar(&format!(
+            "SELECT {column} FROM user_media_state WHERE user_id = ?1 AND media_id = ?2"
+        ))
+        .bind(user_id)
+        .bind(media_id)
+        .fetch_optional(db)
+        .await
+        .log_err("failed to read the item's remembered language")
+        .ok()
+        .flatten();
+        if let Some(own) = own.flatten() {
+            return Some(own);
+        }
+        sqlx::query_scalar(&format!(
+            "SELECT {column} FROM user_media_state \
+             WHERE user_id = ?1 AND {column} IS NOT NULL \
+             ORDER BY {column}_at DESC LIMIT 1"
+        ))
+        .bind(user_id)
+        .fetch_optional(db)
+        .await
+        .log_err("failed to read the user's last chosen language")
+        .ok()
+        .flatten()
+    }
+
+    /// Record the languages the user just chose on `media`. `None` leaves that
+    /// side as it was.
+    pub async fn remember_languages(
+        db: &SqlitePool,
+        user: &User,
+        media: &super::Media,
+        audio: Option<&str>,
+        subtitle: Option<&remux_sdks::remux::RememberedSubtitle>,
+    ) -> Result<()> {
+        if audio.is_none() && subtitle.is_none() {
+            return Ok(());
+        }
+        let mut ms = Self::get_or_new(db, user, media).await?;
+        let now = chrono::Utc::now().naive_utc();
+        if let Some(audio) = audio {
+            ms.audio_lang = Some(audio.to_string());
+            ms.audio_lang_at = Some(now);
+        }
+        if let Some(subtitle) = subtitle {
+            ms.subtitle_lang_at = Some(now);
+            ms.subtitle_lang = Some(
+                subtitle
+                    .as_stored()
+                    .to_string(),
+            );
+        }
+        ms.save(db)
+            .await
+    }
+
     pub async fn save(&self, db: &SqlitePool) -> Result<()> {
         debug!(
             "Saving user media state for user {} and media_id {}",
@@ -1138,9 +1366,16 @@ impl UserMediaState {
                 last_played_at,
                 subtitle_idx,
                 audio_idx,
-                rating
+                rating,
+                watchlist,
+                ignored,
+                watchlisted_at,
+                audio_lang,
+                audio_lang_at,
+                subtitle_lang,
+                subtitle_lang_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
             ON CONFLICT(user_id, media_id)
             DO UPDATE SET
                 media_raw = excluded.media_raw,
@@ -1152,7 +1387,14 @@ impl UserMediaState {
                 last_played_at = excluded.last_played_at,
                 subtitle_idx = excluded.subtitle_idx,
                 audio_idx = excluded.audio_idx,
-                rating = excluded.rating
+                rating = excluded.rating,
+                watchlist = excluded.watchlist,
+                ignored = excluded.ignored,
+                watchlisted_at = excluded.watchlisted_at,
+                audio_lang = excluded.audio_lang,
+                audio_lang_at = excluded.audio_lang_at,
+                subtitle_lang = excluded.subtitle_lang,
+                subtitle_lang_at = excluded.subtitle_lang_at
             "#,
         )
         .bind(self.user_id)
@@ -1167,6 +1409,13 @@ impl UserMediaState {
         .bind(self.subtitle_idx)
         .bind(self.audio_idx)
         .bind(self.rating)
+        .bind(self.watchlist)
+        .bind(self.ignored)
+        .bind(self.watchlisted_at)
+        .bind(&self.audio_lang)
+        .bind(self.audio_lang_at)
+        .bind(&self.subtitle_lang)
+        .bind(self.subtitle_lang_at)
         .execute(db)
         .await?;
 
@@ -1191,12 +1440,24 @@ impl UserMediaState {
             if let Some(media_ids) = &filter.media_id {
                 qb.push_in("media_id", &media_ids);
             }
-            if let Some(played) = &filter.played {
-                qb.push(" AND play_count > 0");
+            if let Some(played) = filter.played {
+                qb.push(if played {
+                    " AND play_count > 0"
+                } else {
+                    " AND play_count = 0"
+                });
             }
             if let Some(favorite) = &filter.favorite {
                 qb.push(" AND favorite = ")
                     .push_bind(favorite);
+            }
+            if let Some(watchlist) = &filter.watchlist {
+                qb.push(" AND watchlist = ")
+                    .push_bind(watchlist);
+            }
+            if let Some(ignored) = &filter.ignored {
+                qb.push(" AND ignored = ")
+                    .push_bind(ignored);
             }
         }
 
@@ -1579,6 +1840,7 @@ mod playback_threshold_tests {
             ticks(secs),
             None,
             None,
+            None,
             media.runtime,
         )
         .await
@@ -1641,10 +1903,168 @@ mod playback_threshold_tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
         assert!(!crossed, "no runtime means no threshold was applied");
+    }
+}
+
+#[cfg(test)]
+mod live_tv_position_tests {
+    use super::*;
+    use crate::{db, integration_test::new_test_server};
+
+    async fn report(
+        ctx: &crate::AppContext,
+        user: &User,
+        media: &db::Media,
+    ) -> Result<bool> {
+        UserMediaState::update_playback(
+            &ctx.db,
+            user,
+            media,
+            212 * 10_000_000,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Jellyfin stores 0 for live TV (`SupportsPositionTicksResume` is false),
+    /// so a channel is never opened at an offset.
+    #[tokio::test]
+    async fn a_channel_keeps_no_playback_position() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let user = db::User::get_by_username(&ctx.db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut channel = crate::integration_test::seed_movie(ctx).await;
+        channel.kind = db::MediaKind::TvChannel;
+
+        report(ctx, &user, &channel)
+            .await
+            .unwrap();
+        let state = UserMediaState::get_or_new(&ctx.db, &user, &channel)
+            .await
+            .unwrap();
+        assert_eq!(state.playback_position, 0);
+
+        // Anything recorded before is not handed to clients either.
+        let mut stale = state;
+        stale.playback_position = 835;
+        let dto = crate::api::models::db_state_to_dto(stale, &channel);
+        assert_eq!(dto.playback_position_ticks, 0);
+
+        let movie = crate::integration_test::seed_movie(ctx).await;
+        report(ctx, &user, &movie)
+            .await
+            .unwrap();
+        let state = UserMediaState::get_or_new(&ctx.db, &user, &movie)
+            .await
+            .unwrap();
+        assert_eq!(state.playback_position, 212, "a movie still resumes");
+    }
+
+    /// Clearing the stored position must not hide that a program with a known
+    /// duration was watched to the end.
+    #[tokio::test]
+    async fn a_program_watched_to_the_end_is_still_marked_played() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let user = db::User::get_by_username(&ctx.db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut program = crate::integration_test::seed_movie(ctx).await;
+        program.kind = db::MediaKind::TvProgram;
+        let runtime = program
+            .runtime
+            .expect("seeded runtime");
+
+        let played = UserMediaState::update_playback(
+            &ctx.db,
+            &user,
+            &program,
+            runtime * 95 / 100 * 10_000_000,
+            None,
+            None,
+            None,
+            program.runtime,
+        )
+        .await
+        .unwrap();
+
+        assert!(played, "95% of a program is watched");
+        let state = UserMediaState::get_or_new(&ctx.db, &user, &program)
+            .await
+            .unwrap();
+        assert_eq!(state.playback_position, 0);
+    }
+}
+
+#[cfg(test)]
+mod remembered_index_tests {
+    use super::*;
+    use crate::{db, integration_test::new_test_server};
+
+    /// Track indexes are saved with the release they were picked on, and a
+    /// report from another release drops the index it leaves unchanged.
+    #[tokio::test]
+    async fn indexes_are_saved_with_their_release() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let user = db::User::get_by_username(&ctx.db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        let media = crate::integration_test::seed_movie(ctx).await;
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        let report = |audio, subtitle, release| {
+            UserMediaState::update_playback(
+                &ctx.db, &user, &media, 10_000_000, audio, subtitle, release, None,
+            )
+        };
+        let indexes = || async {
+            UserMediaState::get_or_new(&ctx.db, &user, &media)
+                .await
+                .unwrap()
+                .remembered_indexes()
+        };
+
+        report(Some(1), Some(3), Some(first))
+            .await
+            .unwrap();
+        assert_eq!(indexes().await, (Some(1), Some(3), Some(first)));
+
+        report(Some(2), None, Some(second))
+            .await
+            .unwrap();
+        assert_eq!(
+            indexes().await,
+            (Some(2), None, Some(second)),
+            "subtitle 3 was picked on the first release"
+        );
+
+        report(Some(1), None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            indexes().await,
+            (None, None, None),
+            "an index without its release is not recalled"
+        );
     }
 }
 
@@ -1918,7 +2338,7 @@ mod identity_reattach_tests {
             season: None,
             episode: None,
         };
-        let mut pre_existing = UserMediaState {
+        let pre_existing = UserMediaState {
             user_id: user.id,
             media_id: Uuid::new_v4(),
             media_raw: partial_raw.identity_key(),
@@ -2013,6 +2433,79 @@ mod identity_reattach_tests {
         assert_eq!(row.play_count, 7);
     }
 
+    /// A title with no choice of its own follows the language chosen most
+    /// recently, not the title played most recently: replaying an old title
+    /// moves `last_played_at`, which is not a choice.
+    #[tokio::test]
+    async fn the_last_chosen_language_wins_over_the_last_played_title() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let user = db::User::get_by_username(&ctx.db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        let movie = async |imdb: &str| {
+            let mut movie = db::Media {
+                title: imdb.to_string(),
+                kind: db::MediaKind::Movie,
+                external_ids: db::ExternalIds {
+                    imdb: db::NonEmptyString::try_new(imdb.to_string()).ok(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            movie
+                .save(&ctx.db)
+                .await
+                .unwrap();
+            movie
+        };
+        let (a, b, c) = (
+            movie("tt0000001").await,
+            movie("tt0000002").await,
+            movie("tt0000003").await,
+        );
+        let off = remux_sdks::remux::RememberedSubtitle::Off;
+        UserMediaState::remember_languages(&ctx.db, &user, &a, Some("fr"), Some(&off))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        UserMediaState::remember_languages(&ctx.db, &user, &b, Some("en"), None)
+            .await
+            .unwrap();
+        // Replaying `a` moves its play time past `b`'s.
+        sqlx::query(
+            "UPDATE user_media_state SET last_played_at = ? WHERE media_id = ?",
+        )
+        .bind(chrono::Utc::now().naive_utc() + chrono::Duration::minutes(1))
+        .bind(a.id)
+        .execute(&ctx.db)
+        .await
+        .unwrap();
+
+        let for_c =
+            UserMediaState::remembered_languages(&ctx.db, &user.id, &c.id).await;
+        assert_eq!(
+            for_c
+                .audio
+                .as_deref(),
+            Some("en")
+        );
+        // Audio and subtitles look separately: only `a` ever chose subtitles.
+        assert_eq!(for_c.subtitle, Some(off));
+        // A title's own choice comes first.
+        let for_a =
+            UserMediaState::remembered_languages(&ctx.db, &user.id, &a.id).await;
+        assert_eq!(
+            for_a
+                .audio
+                .as_deref(),
+            Some("fr")
+        );
+    }
+
     /// A row can already exist at the *target* id when `get_or_new` goes to
     /// move an identity-matched row there — e.g. the user watched the
     /// reimported item before this sweep ran. Regression: an earlier version
@@ -2040,12 +2533,14 @@ mod identity_reattach_tests {
         let raw = media.identity_raw(None);
         sqlx::query(
             "INSERT INTO user_media_state \
-             (user_id, media_id, media_raw, favorite, play_count, last_played_at) \
-             VALUES (?, ?, ?, 1, 5, ?)",
+             (user_id, media_id, media_raw, favorite, play_count, last_played_at, \
+              watchlist, ignored, watchlisted_at) \
+             VALUES (?, ?, ?, 1, 5, ?, 1, 1, ?)",
         )
         .bind(user.id)
         .bind(media.id)
         .bind(raw.identity_key())
+        .bind(old_time)
         .bind(old_time)
         .execute(&ctx.db)
         .await
@@ -2099,6 +2594,15 @@ mod identity_reattach_tests {
             "play_count must take the max, not whichever side happened to win"
         );
         assert_eq!(merged.media_id, reimported.id);
+        assert!(
+            merged.watchlist && merged.ignored,
+            "watchlist and ignored are monotonic too"
+        );
+        assert_eq!(
+            merged.watchlisted_at,
+            Some(old_time),
+            "the watchlist keeps when the item was first added"
+        );
 
         // No duplicate/orphaned row should remain at the old id, and the
         // merge must actually be persisted, not just returned in memory.

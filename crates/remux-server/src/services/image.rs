@@ -30,14 +30,14 @@ const MAX_TEXT_FRACTION: f32 = 0.90;
 const POSTER_W: u32 = 190;
 const POSTER_H: u32 = 285;
 
-/// A four-by-four poster sheet gives the grid enough depth to overflow the frame.
-const GRID_POSTER_LIMIT: usize = 16;
+/// A three-by-three poster sheet gives the grid enough depth to overflow the frame.
+const GRID_POSTER_LIMIT: usize = 9;
 /// A grid cell should use its own source poster whenever the collection has
 /// enough artwork. Repeating posters makes the projected sheet look synthetic.
 const GRID_SOURCE_POSTER_LIMIT: usize = GRID_POSTER_LIMIT;
-const GRID_COLUMNS: usize = 4;
-const GRID_POSTER_W: u32 = 161;
-const GRID_POSTER_H: u32 = 241;
+const GRID_COLUMNS: usize = 3;
+const GRID_POSTER_W: u32 = 260;
+const GRID_POSTER_H: u32 = 390;
 const GRID_GUTTER: u32 = 10;
 
 /// Inset for text overlays, so copy does not sit flush with the image edge.
@@ -64,6 +64,29 @@ static FONT_MERRIWEATHER: &[u8] = include_bytes!("../../assets/fonts/Merriweathe
 static FONT_PLAYFAIR_DISPLAY: &[u8] =
     include_bytes!("../../assets/fonts/PlayfairDisplay.ttf");
 static FONT_BEBAS_NEUE: &[u8] = include_bytes!("../../assets/fonts/BebasNeue.ttf");
+
+/// Glyph-coverage fallback chain for text overlays: `ab_glyph` renders a
+/// whole string with one font, so a codepoint missing from the user's chosen
+/// font (a symbol like ♥ that not every display font includes) draws as
+/// nothing rather than falling back to a font that has it. Tried in this
+/// order for any character the primary font lacks; Merriweather is first
+/// since it happens to carry the widest symbol coverage of the bundled set.
+/// This does not add support for color/pictographic emoji — `ab_glyph` can
+/// only rasterize monochrome vector outlines, so a true emoji codepoint has
+/// no glyph in any of these fonts either and still renders as nothing.
+const FALLBACK_FONT_BYTES: &[&[u8]] = &[
+    FONT_MERRIWEATHER,
+    FONT_ROBOTO,
+    FONT_OPEN_SANS,
+    FONT_LATO,
+    FONT_MONTSERRAT,
+    FONT_POPPINS,
+    FONT_OSWALD,
+    FONT_RALEWAY,
+    FONT_PLAYFAIR_DISPLAY,
+    FONT_BEBAS_NEUE,
+    FONT_BOLD,
+];
 static PROVIDER_LOGO_NETFLIX: &[u8] =
     include_bytes!("../../assets/provider-logos/netflix.png");
 static PROVIDER_LOGO_PRIME_VIDEO: &[u8] =
@@ -235,7 +258,17 @@ pub struct ImageProcessOptions {
 
 impl ImageProcessOptions {
     /// Returns true when any transformation is requested.
+    ///
+    /// Disabled below (always `false`): different clients request wildly
+    /// different exact dimensions for the same item, and `apply_sizing`'s
+    /// crop-to-fill can cut into a generated collection image's text overlay
+    /// depending on which aspect ratio a given client happens to ask for
+    /// (#435). Until sizing is reworked to never crop into overlay content,
+    /// not resizing at all is safer than resizing inconsistently per client.
+    /// The real logic is kept below, dead, for when that rework happens.
+    #[allow(unreachable_code)]
     pub fn needs_processing(&self) -> bool {
+        return false;
         self.fill_width
             .is_some()
             || self
@@ -265,16 +298,6 @@ impl ImageProcessOptions {
             || self
                 .format
                 .is_some()
-    }
-
-    fn output_format(&self) -> ImageFormat {
-        match self
-            .format
-            .as_deref()
-        {
-            Some("png") => ImageFormat::Png,
-            _ => ImageFormat::Jpeg,
-        }
     }
 
     pub fn content_type(&self) -> &'static str {
@@ -397,7 +420,7 @@ impl ImageService {
     /// on those ids means a stale composite is never served — a changed
     /// Backdrop or Logo naturally misses the old cache file and regenerates.
     /// Never registered in `media_images` — purely a cache entry, wiped like
-    /// any other by `ClearImageCacheTask`. Returns the derived cache key
+    /// any other by the Clear Cache and Clean Cache Directory tasks. Returns the derived cache key
     /// alongside the bytes so the caller can reuse it as `process_image`'s
     /// `source_key`, giving per-size variants the same change-detection.
     pub async fn cached_synthetic_thumb(
@@ -461,8 +484,8 @@ impl ImageService {
             match logo {
                 Some(logo) => {
                     let mut canvas = DynamicImage::ImageRgb8(dimmed).into_rgba8();
-                    let max_logo_h = OUT_H / 3;
-                    let max_logo_w = (OUT_W as f32 * 0.7) as u32;
+                    let max_logo_h = OUT_H * 3 / 4;
+                    let max_logo_w = (OUT_W as f32 * 0.9) as u32;
                     let scale = (max_logo_h as f32 / logo.height() as f32)
                         .min(max_logo_w as f32 / logo.width() as f32);
                     let lw = (logo.width() as f32 * scale) as u32;
@@ -670,6 +693,28 @@ impl ImageService {
             .as_ref()
             .map(|c| c.layout)
             .unwrap_or_default();
+        let background_color = config
+            .as_ref()
+            .and_then(|config| {
+                config
+                    .background_color
+                    .as_ref()
+                    .and_then(|color| parse_hex_color(color.as_ref()))
+            })
+            .or_else(|| {
+                config
+                    .as_ref()
+                    .and_then(|config| match &config.overlay {
+                        CollectionOverlay::StreamingLogo { provider_name, .. } => {
+                            provider_name
+                                .as_deref()
+                                .and_then(crate::services::stream_provider::StreamProvider::brand_color)
+                        }
+                        _ => None,
+                    })
+                    .and_then(parse_hex_color)
+            })
+            .unwrap_or([0, 0, 0]);
 
         // Resolve a custom background before looking up the poster grid. It is
         // the entire composition when present, so poster downloads would be
@@ -779,9 +824,7 @@ impl ImageService {
                         )
                         .into_rgba8()
                 })
-                .unwrap_or_else(|| {
-                    RgbaImage::from_pixel(OUT_W, OUT_H, Rgba([18, 18, 22, 255]))
-                });
+                .unwrap_or_else(|| gradient_background(background_color));
 
             let max_n = if layout == CollectionPosterLayout::Grid {
                 GRID_POSTER_LIMIT
@@ -881,26 +924,6 @@ impl ImageService {
         let bytes = tokio::fs::read(path).await?;
         Ok(image::load_from_memory(&bytes)?.into_rgba8())
     }
-
-    async fn fetch_and_resize(url: &str) -> anyhow::Result<RgbImage> {
-        let img = Self::fetch_rgb(url).await?;
-        Ok(image::imageops::resize(
-            &img,
-            OUT_W,
-            OUT_H,
-            image::imageops::FilterType::Lanczos3,
-        ))
-    }
-
-    async fn read_local_and_resize(path: &str) -> anyhow::Result<RgbImage> {
-        let img = Self::read_rgb(path).await?;
-        Ok(image::imageops::resize(
-            &img,
-            OUT_W,
-            OUT_H,
-            image::imageops::FilterType::Lanczos3,
-        ))
-    }
 }
 
 /// Builds the query that finds a collection's own member items, for poster
@@ -937,6 +960,7 @@ fn collection_item_filter(
             let kinds = match &collection.collection_media_kind {
                 Some(db::CollectionMediaKind::Movie) => vec![db::MediaKind::Movie],
                 Some(db::CollectionMediaKind::Series) => vec![db::MediaKind::Series],
+                Some(db::CollectionMediaKind::Episode) => vec![db::MediaKind::Episode],
                 Some(db::CollectionMediaKind::Mixed) => {
                     vec![db::MediaKind::Movie, db::MediaKind::Series]
                 }
@@ -982,6 +1006,18 @@ fn collection_item_filter(
     }
 }
 
+/// Whether the collection's items differ per user (favourites or watchlist
+/// rule). Its image is shared by everyone, so it must not show any one user's
+/// items.
+fn is_per_user(
+    collection: &db::Media,
+    smart_filter_override: Option<&CollectionFilter>,
+) -> bool {
+    smart_filter_override
+        .or_else(|| collection.parse_smart_filter())
+        .is_some_and(CollectionFilter::is_per_user)
+}
+
 /// Collect distinct poster image paths/URLs from collection items.
 async fn collect_poster_urls(
     _id: Uuid,
@@ -990,6 +1026,9 @@ async fn collect_poster_urls(
     limit: u32,
     smart_filter_override: Option<&CollectionFilter>,
 ) -> Vec<String> {
+    if is_per_user(collection, smart_filter_override) {
+        return Vec::new();
+    }
     // Inspect extra records so duplicate artwork does not consume a grid cell.
     let filter = db::MediaFilter {
         limit: Some(limit.saturating_mul(2)),
@@ -1028,6 +1067,12 @@ async fn find_backdrop_url_from_collection(
     collection: &db::Media,
     db: &sqlx::SqlitePool,
 ) -> anyhow::Result<String> {
+    if is_per_user(collection, None) {
+        anyhow::bail!(
+            "collection {} lists different items per user",
+            collection.id
+        );
+    }
     let filter = db::MediaFilter {
         limit: Some(8),
         ..collection_item_filter(collection, None)
@@ -1065,9 +1110,9 @@ async fn find_backdrop_url_from_collection(
 
 /// Poster positions (canvas center_x, center_y, clockwise angle°) for a given layout and n posters.
 fn layout_positions(layout: CollectionPosterLayout, n: usize) -> Vec<(i64, i64, f32)> {
-    match layout {
+    let positions = match layout {
         // No posters are stamped for either layout — None skips them entirely,
-        // and Grid is rendered as one transformed 4×4 plane by `stamp_grid`.
+        // and Grid is rendered as one transformed 3×3 plane by `stamp_grid`.
         CollectionPosterLayout::None | CollectionPosterLayout::Grid => Vec::new(),
         // Clean horizontal shelf, barely overlapping.
         CollectionPosterLayout::Row => match n {
@@ -1093,6 +1138,18 @@ fn layout_positions(layout: CollectionPosterLayout, n: usize) -> Vec<(i64, i64, 
                 (882, 244, 17.0),
             ],
         },
+    };
+
+    if matches!(
+        layout,
+        CollectionPosterLayout::Row | CollectionPosterLayout::Scatter
+    ) {
+        positions
+            .into_iter()
+            .map(|(x, y, angle)| (x + 50, y, angle))
+            .collect()
+    } else {
+        positions
     }
 }
 
@@ -1120,7 +1177,7 @@ fn apply_rounded_corners(img: &mut RgbaImage) {
     }
 }
 
-/// Build a non-overlapping 4×4 poster sheet, then project it as a single
+/// Build a non-overlapping 3×3 poster sheet, then project it as a single
 /// skewed plane. The plane starts beyond the text area and is intentionally
 /// larger than the output canvas, so it reads as a background element.
 fn stamp_grid(canvas: &mut RgbaImage, posters: &[RgbaImage]) {
@@ -1153,12 +1210,12 @@ fn stamp_grid(canvas: &mut RgbaImage, posters: &[RgbaImage]) {
     }
 
     // An affine projection with a subtle clockwise rotation and horizontal
-    // shear. Its centre sits off the right edge; most of the 4×4 sheet is
+    // shear. Its centre sits off the right edge; most of the 3×3 sheet is
     // therefore clipped, leaving roughly the right third of the image visible.
-    let (a, b, c, d) = (0.78f32, -0.12f32, 0.12f32, 0.75f32);
+    let (a, b, c, d) = (0.74f32, -0.23f32, 0.23f32, 0.71f32);
     let determinant = a * d - b * c;
-    let centre_x = 875.0;
-    let centre_y = 270.0;
+    let centre_x = 835.0;
+    let centre_y = 320.0;
     let half_w = grid_w as f32 / 2.0;
     let half_h = grid_h as f32 / 2.0;
     let mut projected = RgbaImage::new(OUT_W, OUT_H);
@@ -1341,6 +1398,7 @@ fn apply_overlay_sync(
                 CollectionFontWeight::Bold => 700.0,
             };
             let _ = font.set_variation(b"wght", weight);
+            let fallbacks = fallback_fonts(weight);
 
             let max_w = if centered {
                 OUT_W as f32 * 0.85
@@ -1369,24 +1427,29 @@ fn apply_overlay_sync(
                 } else {
                     TEXT_LEFT_MARGIN
                 };
-                draw_text_mut(
+                draw_text_with_fallback(
                     canvas,
                     Rgba([255, 255, 255, 255]),
                     x,
                     y,
                     scale,
                     &font,
+                    &fallbacks,
                     line,
                 );
             }
         }
         CollectionOverlay::StreamingLogo { .. } => {
             if let Some(logo) = logo_image {
-                let max_logo_h = OUT_H / 3;
+                let max_logo_h = if centered {
+                    OUT_H * 9 / 25
+                } else {
+                    OUT_H * 3 / 10
+                };
                 let max_logo_w = if centered {
                     (OUT_W as f32 * 0.7) as u32
                 } else {
-                    (TEXT_AREA_END - TEXT_LEFT_MARGIN as u32).min(OUT_W / 3)
+                    (OUT_W as f32 * 0.34) as u32
                 };
                 let scale = (max_logo_h as f32 / logo.height() as f32)
                     .min(max_logo_w as f32 / logo.width() as f32);
@@ -1404,6 +1467,16 @@ fn apply_overlay_sync(
                     TEXT_LEFT_MARGIN as i64
                 };
                 let ly = (OUT_H.saturating_sub(lh) / 2) as i64;
+                let mut shadow = scaled.clone();
+                for pixel in shadow.pixels_mut() {
+                    if pixel[3] > 0 {
+                        pixel[0] = 0;
+                        pixel[1] = 0;
+                        pixel[2] = 0;
+                        pixel[3] = (pixel[3] as f32 * 0.35) as u8;
+                    }
+                }
+                image::imageops::overlay(canvas, &shadow, lx + 3, ly + 3);
                 image::imageops::overlay(canvas, &scaled, lx, ly);
             }
         }
@@ -1513,7 +1586,37 @@ fn wrap_words(
 }
 
 fn solid_background() -> RgbImage {
-    RgbImage::from_pixel(OUT_W, OUT_H, Rgb([30, 30, 30]))
+    RgbImage::from_pixel(OUT_W, OUT_H, Rgb([0, 0, 0]))
+}
+
+fn parse_hex_color(value: &str) -> Option<[u8; 3]> {
+    let value = value.strip_prefix('#')?;
+    if value.len() != 6 {
+        return None;
+    }
+    Some([
+        u8::from_str_radix(&value[0..2], 16).ok()?,
+        u8::from_str_radix(&value[2..4], 16).ok()?,
+        u8::from_str_radix(&value[4..6], 16).ok()?,
+    ])
+}
+
+fn gradient_background(color: [u8; 3]) -> RgbaImage {
+    let mut image = RgbaImage::new(OUT_W, OUT_H);
+    for y in 0..OUT_H {
+        let t = y as f32 / (OUT_H.saturating_sub(1)) as f32;
+        let factor = 0.7 + t * 0.3;
+        let pixel = Rgba([
+            (color[0] as f32 * factor) as u8,
+            (color[1] as f32 * factor) as u8,
+            (color[2] as f32 * factor) as u8,
+            255,
+        ]);
+        for x in 0..OUT_W {
+            image.put_pixel(x, y, pixel);
+        }
+    }
+    image
 }
 
 /// Blend a semi-transparent black overlay over the image to darken it,
@@ -1568,6 +1671,83 @@ fn measure_text_width(font: &FontRef<'_>, scale: PxScale, text: &str) -> f32 {
         prev = Some(glyph_id);
     }
     width
+}
+
+/// Loads the fallback chain (see `FALLBACK_FONT_BYTES`) at the given variable
+/// weight, matching whatever the primary font was set to. Built fresh per
+/// call — cheap, since this only parses font headers, not glyph outlines.
+fn fallback_fonts(weight: f32) -> Vec<FontRef<'static>> {
+    use ab_glyph::VariableFont;
+    FALLBACK_FONT_BYTES
+        .iter()
+        .filter_map(|bytes| FontRef::try_from_slice(bytes).ok())
+        .map(|mut font| {
+            let _ = font.set_variation(b"wght", weight);
+            font
+        })
+        .collect()
+}
+
+/// Whether `font` has a real glyph for `c`. `ab_glyph` returns glyph id 0
+/// (`.notdef`) for anything outside the font's coverage, which is otherwise
+/// indistinguishable from a legitimately empty glyph.
+fn font_covers(font: &FontRef<'_>, c: char) -> bool {
+    c.is_whitespace()
+        || font
+            .glyph_id(c)
+            .0
+            != 0
+}
+
+/// Draws `text` at `(x, y)`, substituting the first fallback font that has a
+/// given character instead of leaving it blank when `primary` doesn't cover
+/// it — e.g. a symbol like ♥ that only some of the bundled fonts include.
+/// Splits `text` into runs by resolved font and draws each run separately;
+/// kerning across a font switch is not applied, a minor cosmetic gap next to
+/// an already-uncommon fallback character. This does not add support for
+/// color/pictographic emoji: `ab_glyph` only rasterizes monochrome vector
+/// outlines, so a true emoji codepoint has no glyph in any of these fonts
+/// either and still renders as nothing.
+fn draw_text_with_fallback<'f>(
+    canvas: &mut RgbaImage,
+    color: Rgba<u8>,
+    x: i32,
+    y: i32,
+    scale: PxScale,
+    primary: &'f FontRef<'f>,
+    fallbacks: &'f [FontRef<'f>],
+    text: &str,
+) {
+    let font_for = |c: char| -> &'f FontRef<'f> {
+        if font_covers(primary, c) {
+            return primary;
+        }
+        fallbacks
+            .iter()
+            .find(|f| font_covers(f, c))
+            .unwrap_or(primary)
+    };
+
+    let mut cursor_x = x as f32;
+    let mut run = String::new();
+    let mut run_font: Option<&'f FontRef<'f>> = None;
+
+    for c in text.chars() {
+        let f = font_for(c);
+        let same = run_font.is_some_and(|rf| std::ptr::eq(rf, f));
+        if !same && !run.is_empty() {
+            let font = run_font.unwrap();
+            draw_text_mut(canvas, color, cursor_x as i32, y, scale, font, &run);
+            cursor_x += measure_text_width(font, scale, &run);
+            run.clear();
+        }
+        run_font = Some(f);
+        run.push(c);
+    }
+    if !run.is_empty() {
+        let font = run_font.unwrap();
+        draw_text_mut(canvas, color, cursor_x as i32, y, scale, font, &run);
+    }
 }
 
 fn ext_for_content_type(ct: &str) -> &'static str {
@@ -1705,6 +1885,28 @@ fn apply_sizing(img: DynamicImage, opts: &ImageProcessOptions) -> DynamicImage {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_watchlist_collection_is_not_drawn_from_anyones_items() {
+        use remux_sdks::remux::{CollectionFilter, FilterGroup, FilterRule};
+        let filter = |rule| CollectionFilter {
+            groups: vec![FilterGroup {
+                rules: vec![rule],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let collection = db::Media {
+            collection_smart_filter: Some(filter(FilterRule::Watchlist {
+                value: true,
+            })),
+            ..Default::default()
+        };
+        assert!(super::is_per_user(&collection, None));
+        // A preview of an edited filter is judged by that filter instead.
+        let edited = filter(FilterRule::HasTrailer { value: true });
+        assert!(!super::is_per_user(&collection, Some(&edited)));
+    }
+
     use super::*;
 
     #[test]
@@ -1712,8 +1914,8 @@ mod tests {
         assert_eq!(
             grid_dimensions(),
             (
-                4 * GRID_POSTER_W + 3 * GRID_GUTTER,
-                4 * GRID_POSTER_H + 3 * GRID_GUTTER,
+                3 * GRID_POSTER_W + 2 * GRID_GUTTER,
+                3 * GRID_POSTER_H + 2 * GRID_GUTTER,
             )
         );
     }

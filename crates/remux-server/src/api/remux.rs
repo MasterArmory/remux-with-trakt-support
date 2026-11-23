@@ -1,18 +1,16 @@
 use anyhow::Result as AnyResult;
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::StatusCode,
-    response::{IntoResponse, Response},
+    response::IntoResponse,
 };
-use chrono::{DateTime, Duration, Utc};
-use remux_macros::{delete, get, post, query};
-use serde::{Deserialize, Serialize};
-use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use remux_macros::{get, post};
+use serde::Serialize;
+use std::collections::HashSet;
 
 use crate::{
-    AppState, OptionExt,
+    AppState,
     common::tmdb_client,
     db::{self, auth},
     sdks::{self, CachedEndpoint},
@@ -21,315 +19,8 @@ use crate::{
 use axum_anyhow::ApiResult as Result;
 use uuid::Uuid;
 
-const CACHE_KEY_PREFIX: &str = "remux:cache:";
 const WATCH_PROVIDERS_CACHE_TTL: std::time::Duration =
     std::time::Duration::from_secs(72 * 60 * 60);
-
-#[query]
-#[derive(Debug, Default)]
-pub struct NamespaceQuery {
-    #[serde(default)]
-    pub ns: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct CacheSetRequest {
-    #[serde(rename = "Value", alias = "value")]
-    pub value: String,
-    #[serde(rename = "TtlSeconds", alias = "ttlSeconds", default)]
-    pub ttl_seconds: i64,
-}
-
-#[derive(Debug, Deserialize, Default)]
-pub struct CacheBulkRequest {
-    #[serde(default, alias = "Keys")]
-    pub keys: Vec<String>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct CacheGetResponse {
-    pub value: String,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct CacheStatsResponse {
-    pub total_keys: usize,
-    pub active_keys: usize,
-    pub expired_keys: usize,
-    pub namespaces: usize,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct CacheRecord {
-    value: String,
-    expires_at: Option<DateTime<Utc>>,
-}
-
-fn encode_component(value: &str) -> String {
-    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
-}
-
-fn decode_component(value: &str) -> String {
-    let wrapped = format!("v={value}");
-    url::form_urlencoded::parse(wrapped.as_bytes())
-        .find_map(|(k, v)| if k == "v" { Some(v.into_owned()) } else { None })
-        .unwrap_or_else(|| value.to_string())
-}
-
-fn cache_storage_key(ns: &str, key: &str) -> String {
-    format!(
-        "{CACHE_KEY_PREFIX}{}:{}",
-        encode_component(ns),
-        encode_component(key)
-    )
-}
-
-fn parse_cache_storage_key(storage_key: &str) -> Option<(String, String)> {
-    if !storage_key.starts_with(CACHE_KEY_PREFIX) {
-        return None;
-    }
-
-    let rest = &storage_key[CACHE_KEY_PREFIX.len()..];
-    let (ns_enc, key_enc) = rest.split_once(':')?;
-    Some((decode_component(ns_enc), decode_component(key_enc)))
-}
-
-fn normalize_registration_id(id: &str) -> String {
-    id.strip_prefix("request-")
-        .unwrap_or(id)
-        .to_string()
-}
-
-fn compute_expiration(ttl_seconds: i64) -> Option<DateTime<Utc>> {
-    if ttl_seconds <= 0 {
-        return None;
-    }
-
-    // Clamp to avoid pathological values.
-    let ttl = ttl_seconds.clamp(1, 60 * 60 * 24 * 365 * 10);
-    Utc::now().checked_add_signed(Duration::seconds(ttl))
-}
-
-fn is_expired(record: &CacheRecord) -> bool {
-    match record.expires_at {
-        Some(ts) => ts <= Utc::now(),
-        None => false,
-    }
-}
-
-async fn delete_cache_record(
-    db_pool: &sqlx::SqlitePool,
-    ns: &str,
-    key: &str,
-) -> AnyResult<()> {
-    let storage_key = cache_storage_key(ns, key);
-    sqlx::query("DELETE FROM settings WHERE key = ?1")
-        .bind(storage_key)
-        .execute(db_pool)
-        .await?;
-    Ok(())
-}
-
-async fn load_cache_record(
-    db_pool: &sqlx::SqlitePool,
-    ns: &str,
-    key: &str,
-) -> AnyResult<Option<CacheRecord>> {
-    let storage_key = cache_storage_key(ns, key);
-    let Some(raw) = db::Settings::get(db_pool, &storage_key).await? else {
-        return Ok(None);
-    };
-
-    let record = match serde_json::from_str::<CacheRecord>(&raw) {
-        Ok(parsed) => parsed,
-        Err(_) => CacheRecord {
-            value: raw,
-            expires_at: None,
-        },
-    };
-
-    if is_expired(&record) {
-        delete_cache_record(db_pool, ns, key).await?;
-        return Ok(None);
-    }
-
-    Ok(Some(record))
-}
-
-async fn save_cache_record(
-    db_pool: &sqlx::SqlitePool,
-    ns: &str,
-    key: &str,
-    value: &str,
-    ttl_seconds: i64,
-) -> AnyResult<()> {
-    let record = CacheRecord {
-        value: value.to_string(),
-        expires_at: compute_expiration(ttl_seconds),
-    };
-
-    let storage_key = cache_storage_key(ns, key);
-    let raw = serde_json::to_string(&record)?;
-    db::Settings::set(db_pool, &storage_key, &raw).await
-}
-
-#[get("/remux/cache/stats")]
-pub async fn remux_cache_stats(
-    State(state): State<AppState>,
-    _session: auth::AuthSession,
-) -> Result<Response> {
-    let pattern = format!("{CACHE_KEY_PREFIX}%");
-    let rows = sqlx::query_as::<_, (String, String)>(
-        "SELECT key, value FROM settings WHERE key LIKE ?1",
-    )
-    .bind(pattern)
-    .fetch_all(
-        &state
-            .ctx
-            .db,
-    )
-    .await?;
-
-    let mut namespaces = HashSet::new();
-    let mut active_keys = 0usize;
-    let mut expired_keys = 0usize;
-    let mut expired_storage_keys = Vec::new();
-
-    for (storage_key, raw_value) in &rows {
-        if let Some((ns, _)) = parse_cache_storage_key(storage_key) {
-            namespaces.insert(ns);
-        }
-
-        let parsed = serde_json::from_str::<CacheRecord>(raw_value).ok();
-        let expired = parsed
-            .as_ref()
-            .map(is_expired)
-            .unwrap_or(false);
-
-        if expired {
-            expired_keys += 1;
-            expired_storage_keys.push(storage_key.clone());
-        } else {
-            active_keys += 1;
-        }
-    }
-
-    for storage_key in expired_storage_keys {
-        sqlx::query("DELETE FROM settings WHERE key = ?1")
-            .bind(storage_key)
-            .execute(
-                &state
-                    .ctx
-                    .db,
-            )
-            .await?;
-    }
-
-    let payload = CacheStatsResponse {
-        total_keys: rows.len(),
-        active_keys,
-        expired_keys,
-        namespaces: namespaces.len(),
-    };
-
-    Ok((StatusCode::OK, Json(payload)).into_response())
-}
-
-#[get("/remux/cache/{key}")]
-pub async fn remux_cache_get(
-    State(state): State<AppState>,
-    _session: auth::AuthSession,
-    Path(key): Path<String>,
-    Query(query): Query<NamespaceQuery>,
-) -> Result<Response> {
-    let ns = query.ns;
-
-    let record = load_cache_record(
-        &state
-            .ctx
-            .db,
-        &ns,
-        &key,
-    )
-    .await?
-    .context_not_found("not found")?;
-
-    Ok((
-        StatusCode::OK,
-        Json(CacheGetResponse {
-            value: record.value,
-        }),
-    )
-        .into_response())
-}
-
-#[post("/remux/cache/{key}")]
-pub async fn remux_cache_set(
-    State(state): State<AppState>,
-    _session: auth::AuthSession,
-    Path(key): Path<String>,
-    Query(query): Query<NamespaceQuery>,
-    Json(payload): Json<CacheSetRequest>,
-) -> Result<Response> {
-    save_cache_record(
-        &state
-            .ctx
-            .db,
-        &query.ns,
-        &key,
-        &payload.value,
-        payload.ttl_seconds,
-    )
-    .await?;
-
-    Ok(StatusCode::NO_CONTENT.into_response())
-}
-
-#[delete("/remux/cache/{key}")]
-pub async fn remux_cache_delete(
-    State(state): State<AppState>,
-    _session: auth::AuthSession,
-    Path(key): Path<String>,
-    Query(query): Query<NamespaceQuery>,
-) -> Result<Response> {
-    delete_cache_record(
-        &state
-            .ctx
-            .db,
-        &query.ns,
-        &key,
-    )
-    .await?;
-    Ok(StatusCode::NO_CONTENT.into_response())
-}
-
-#[post("/remux/cache/bulk")]
-pub async fn remux_cache_bulk(
-    State(state): State<AppState>,
-    _session: auth::AuthSession,
-    Query(query): Query<NamespaceQuery>,
-    Json(payload): Json<CacheBulkRequest>,
-) -> Result<Response> {
-    let mut out = HashMap::<String, String>::new();
-
-    for key in payload.keys {
-        if let Some(record) = load_cache_record(
-            &state
-                .ctx
-                .db,
-            &query.ns,
-            &key,
-        )
-        .await?
-        {
-            out.insert(key, record.value);
-        }
-    }
-
-    Ok((StatusCode::OK, Json(out)).into_response())
-}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
@@ -442,17 +133,13 @@ async fn streams_metadata(state: &AppState, id: Uuid) -> AnyResult<StreamsRespon
             .unwrap_or(0)
     });
 
-    let groups = db::StreamGroup::list(
+    let enabled_groups = db::StreamGroup::list_enabled(
         &state
             .ctx
             .db,
     )
     .await
     .unwrap_or_default();
-    let enabled_groups: Vec<&db::StreamGroup> = groups
-        .iter()
-        .filter(|g| g.enabled)
-        .collect();
 
     if enabled_groups.is_empty() {
         let streams = sources
@@ -482,10 +169,11 @@ async fn streams_metadata(state: &AppState, id: Uuid) -> AnyResult<StreamsRespon
                 s.stream_info
                     .as_ref()
                     .map_or(false, |info| {
-                        group.match_outcome(
+                        group.match_outcome_with_runtime(
                             info,
                             s.probe_data
                                 .as_ref(),
+                            s.runtime,
                         ) == db::MatchOutcome::Match
                     })
             })
@@ -501,7 +189,9 @@ async fn streams_metadata(state: &AppState, id: Uuid) -> AnyResult<StreamsRespon
 
         let best = matching[0];
         let description = {
-            use remux_sdks::remux::{StreamRule, format_size_rule, language_label};
+            use remux_sdks::remux::{
+                StreamRule, format_bitrate_rule, format_size_rule, language_label,
+            };
             let parts: Vec<String> = group
                 .filter
                 .rules
@@ -528,6 +218,24 @@ async fn streams_metadata(state: &AppState, id: Uuid) -> AnyResult<StreamsRespon
                         .collect::<Vec<_>>()
                         .join("/"),
                     StreamRule::Size { op, value } => format_size_rule(*op, *value),
+                    StreamRule::Addon { values, .. } => {
+                        if values.len() == 1 {
+                            "1 addon".to_string()
+                        } else {
+                            format!("{} addons", values.len())
+                        }
+                    }
+                    StreamRule::SubtitleLanguage { values, .. } => values
+                        .iter()
+                        .map(|c| format!("{} subs", language_label(c)))
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                    StreamRule::Bitrate { op, value } => {
+                        format_bitrate_rule(*op, *value)
+                    }
+                    StreamRule::Cached { value } => {
+                        if *value { "Cached" } else { "Uncached" }.to_string()
+                    }
                 })
                 .filter(|s| !s.is_empty())
                 .collect();
@@ -657,8 +365,8 @@ pub async fn remux_meta(
         .get_meta(media_type, id)
         .await
     {
-        Ok(meta) => Ok(Json::<remux_sdks::stremio::Meta>(meta).into_response()),
-        Err(_) => {
+        Ok(Some(meta)) => Ok(Json::<remux_sdks::stremio::Meta>(meta).into_response()),
+        Ok(None) | Err(_) => {
             Ok((StatusCode::NOT_FOUND, Json(serde_json::Value::Null)).into_response())
         }
     }
@@ -668,11 +376,16 @@ pub async fn remux_meta(
 // Watch providers
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize)]
-pub struct WatchProviderDto {
-    pub provider_id: i64,
-    pub provider_name: String,
-    pub logo_path: Option<String>,
+fn watch_provider_key(name: &str) -> String {
+    match name
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "amazon prime video" | "prime video" => "amazon prime video".to_string(),
+        "discovery+" | "discovery plus" => "discovery plus".to_string(),
+        name => name.to_string(),
+    }
 }
 
 /// `GET /remux/watch-providers` — list all streaming providers available on TMDB.
@@ -680,7 +393,7 @@ pub struct WatchProviderDto {
 pub async fn get_watch_providers(
     State(state): State<AppState>,
     _session: auth::AdminSession,
-) -> Result<Json<Vec<WatchProviderDto>>> {
+) -> Result<Json<Vec<crate::services::stream_provider::StreamProvider>>> {
     let tmdb_base = state
         .ctx
         .config
@@ -709,18 +422,18 @@ pub async fn get_watch_providers(
         })?
         .results;
 
-    let mut dtos: Vec<WatchProviderDto> = providers
+    let mut dtos: Vec<crate::services::stream_provider::StreamProvider> = providers
         .into_iter()
-        .map(|p| WatchProviderDto {
-            provider_id: p.provider_id,
-            provider_name: p.provider_name,
-            logo_path: p.logo_path,
+        .map(|p| {
+            crate::services::stream_provider::StreamProvider::new(
+                p.provider_id,
+                p.provider_name,
+                p.logo_path,
+            )
         })
         .collect();
-    dtos.sort_by(|a, b| {
-        a.provider_name
-            .cmp(&b.provider_name)
-    });
+    dtos.sort_by_key(|provider| watch_provider_key(&provider.name));
+    dtos.dedup_by(|a, b| watch_provider_key(&a.name) == watch_provider_key(&b.name));
     Ok(Json(dtos))
 }
 

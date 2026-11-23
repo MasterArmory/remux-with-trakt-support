@@ -49,20 +49,20 @@ jobs:
         uses: actions/cache@v4
         with:
           path: jellyfin-web/
-          key: jellyfin-web-v10.11.11
+          key: jellyfin-web-v12.4
 
       - name: Checkout jellyfin-web
         if: steps.cache.outputs.cache-hit != 'true'
         uses: actions/checkout@v4
         with:
           repository: jellyfin/jellyfin-web
-          ref: v10.11.11
+          ref: v12.4
 
       - name: Setup Node
         if: steps.cache.outputs.cache-hit != 'true'
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
           cache: npm
 
       - name: Install dependencies
@@ -84,6 +84,30 @@ jobs:
         with:
           name: jellyfin-web-dist
           path: jellyfin-web/
+          retention-days: 1
+
+  fetch-remux-web:
+    name: Fetch Remux Web
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the newest Remux Web build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # lostb1t/remux-client-releases only publishes nightlies, each with
+          # one remux-web-<sha>.zip. Take the newest.
+          tag=$(gh release list --repo lostb1t/remux-client-releases --limit 1 --json tagName --jq '.[0].tagName')
+          echo "Remux Web from $tag"
+          gh release download "$tag" --repo lostb1t/remux-client-releases --pattern 'remux-web-*.zip'
+          mkdir remux-web
+          unzip -q remux-web-*.zip -d remux-web
+          test -f remux-web/index.html
+
+      - name: Upload Remux Web artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: remux-web-dist
+          path: remux-web/
           retention-days: 1
 
   build-dashboard:
@@ -149,14 +173,14 @@ jobs:
         run: |
           if [ "${{ inputs.desktop }}" = "true" ]; then
             include='[
-              {"runner":"ubuntu-latest","target":"x86_64-unknown-linux-gnu","arch":"amd64","os_name":"linux"},
+              {"runner":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","arch":"amd64","os_name":"linux"},
               {"runner":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu","arch":"arm64","os_name":"linux"},
               {"runner":"macos-latest","target":"x86_64-apple-darwin","arch":"amd64","os_name":"macos"},
               {"runner":"macos-latest","target":"aarch64-apple-darwin","arch":"arm64","os_name":"macos"}
             ]'
           else
             include='[
-              {"runner":"ubuntu-latest","target":"x86_64-unknown-linux-gnu","arch":"amd64","os_name":"linux"},
+              {"runner":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","arch":"amd64","os_name":"linux"},
               {"runner":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu","arch":"arm64","os_name":"linux"}
             ]'
           fi
@@ -174,6 +198,9 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: "sccache"
+      # Keep bundled C code (jemalloc, sqlite, ...) on baseline x86-64 so the
+      # binary runs on CPUs without AVX/BMI2 (e.g. Celeron J4125).
+      CFLAGS_x86_64_unknown_linux_gnu: "-march=x86-64 -mtune=generic"
     strategy:
       fail-fast: false
       matrix:
@@ -227,16 +254,19 @@ jobs:
   build-desktop:
     if: inputs.desktop
     name: Build desktop (${{ matrix.target }})
-    needs: [build-dashboard, build-jellyfin-web]
+    needs: [build-dashboard, build-jellyfin-web, fetch-remux-web]
     runs-on: ${{ matrix.os }}
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: "sccache"
+      # Keep bundled C code (jemalloc, sqlite, ...) on baseline x86-64 so the
+      # binary runs on CPUs without AVX/BMI2 (e.g. Celeron J4125).
+      CFLAGS_x86_64_unknown_linux_gnu: "-march=x86-64 -mtune=generic"
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             artifact: remux-desktop-linux-x86_64
           - os: macos-latest
@@ -271,8 +301,13 @@ jobs:
           df -h /
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          # Windows stays on 1.99 for now: with Cargo 1.100's per-unit build
+          # dirs, sccache expands Cargo's @argfile into a rustc command line
+          # past Windows' 32K limit (os error 206). Back to stable once an
+          # sccache release fixes that.
+          toolchain: ${{ matrix.os == 'windows-latest' && '1.99' || 'stable' }}
           targets: ${{ matrix.target }}
 
       - name: Set up sccache
@@ -288,7 +323,16 @@ jobs:
           cargo set-version "${{ inputs.cargo_version }}"
 
       - name: Install cargo-bundle
-        run: cargo binstall cargo-bundle --no-confirm --force --locked
+        shell: bash
+        run: |
+          # QuickInstall only ships an x86_64 macOS build of cargo-bundle. Run
+          # under Rosetta, it spawns an x86_64 `cc` that the arm64-only command
+          # line tools on macos-26 can't load, so build it natively there.
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            cargo install cargo-bundle --locked
+          else
+            cargo binstall cargo-bundle --no-confirm --force --locked
+          fi
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
@@ -314,12 +358,19 @@ jobs:
           name: jellyfin-web-dist
           path: jellyfin-web/
 
+      - name: Download remux-web artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: remux-web-dist
+          path: remux-web/
+
       - name: Bundle remux-desktop (Linux / macOS)
         if: runner.os != 'Windows'
         env:
           SQLX_OFFLINE: "true"
           DASHBOARD_PATH: ${{ github.workspace }}/target/dx/remux-dashboard/release/web/public
           WEB_PATH: ${{ github.workspace }}/jellyfin-web
+          REMUX_WEB_PATH: ${{ github.workspace }}/remux-web
         run: cargo bundle --release --target ${{ matrix.target }} -p remux-desktop
 
       - name: Build remux-desktop (Windows)
@@ -328,6 +379,7 @@ jobs:
           SQLX_OFFLINE: "true"
           DASHBOARD_PATH: ${{ github.workspace }}/target/dx/remux-dashboard/release/web/public
           WEB_PATH: ${{ github.workspace }}/jellyfin-web
+          REMUX_WEB_PATH: ${{ github.workspace }}/remux-web
         run: cargo build --release --target ${{ matrix.target }} -p remux-desktop
 
       - name: Sign and package bundle (macOS .dmg)
@@ -339,7 +391,7 @@ jobs:
           df -h /
           # The dashboard and jellyfin-web are already embedded in the binary at
           # compile time; drop the downloaded copies so hdiutil has headroom.
-          rm -rf jellyfin-web
+          rm -rf jellyfin-web remux-web
           rm -rf target/dx/remux-dashboard/release/web/public
           # Cargo incremental artifacts are dead weight after a successful link.
           rm -rf target/${{ matrix.target }}/release/incremental
@@ -434,7 +486,7 @@ jobs:
 
   build-docker:
     name: Build Docker (${{ matrix.platform }})
-    needs: [build-dashboard, build-server, build-jellyfin-web]
+    needs: [build-dashboard, build-server, build-jellyfin-web, fetch-remux-web]
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -471,6 +523,12 @@ jobs:
         with:
           name: jellyfin-web-dist
           path: jellyfin-web/
+
+      - name: Download remux-web artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: remux-web-dist
+          path: remux-web/
 
       - name: Download server binary
         uses: actions/download-artifact@v4
@@ -551,4 +609,3 @@ jobs:
         run: |
           docker buildx imagetools create ${{ inputs.docker_tags }} \
             $(printf '${{ env.REGISTRY_IMAGE }}@sha256:%s ' *)
-

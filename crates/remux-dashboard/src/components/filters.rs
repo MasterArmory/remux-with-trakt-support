@@ -32,7 +32,9 @@ fn rule_values(rule: &FilterRule) -> Vec<String> {
             .collect(),
         FilterRule::MediaKind { values, .. } => values.clone(),
         FilterRule::Favorite { .. } => vec![],
+        FilterRule::Watchlist { .. } => vec![],
         FilterRule::Played { .. } => vec![],
+        FilterRule::Upcoming { .. } => vec![],
         _ => vec![],
     }
 }
@@ -235,7 +237,9 @@ fn field_label(key: &str) -> &'static str {
         "collection_id" => "Collection",
         "collection_member" => "Collection",
         "favorite" => "Favorite",
+        "watchlist" => "Watchlist",
         "played" => "Played",
+        "upcoming" => "Upcoming",
         "media_kind" => "Media Kind",
         _ => "",
     }
@@ -246,7 +250,10 @@ fn ops_for_field(field_key: &str) -> Vec<(&'static str, &'static str)> {
         "year" | "rating_audience" | "rating_critic" => {
             vec![("eq", "is"), ("not_eq", "is not"), ("gt", ">"), ("lt", "<")]
         }
-        "parental_rating" | "has_trailer" | "favorite" | "played" => vec![],
+        "parental_rating" | "has_trailer" | "favorite" | "watchlist" | "played"
+        | "upcoming" => {
+            vec![]
+        }
         _ => vec![("is", "is"), ("is_not", "is not")],
     }
 }
@@ -361,8 +368,14 @@ fn rule_to_raw(rule: &FilterRule) -> (String, String, String) {
         FilterRule::Favorite { value } => {
             ("favorite".into(), String::new(), value.to_string())
         }
+        FilterRule::Watchlist { value } => {
+            ("watchlist".into(), String::new(), value.to_string())
+        }
         FilterRule::Played { value } => {
             ("played".into(), String::new(), value.to_string())
+        }
+        FilterRule::Upcoming { value } => {
+            ("upcoming".into(), String::new(), value.to_string())
         }
     }
 }
@@ -477,7 +490,13 @@ fn raw_to_rule(field: &str, op: &str, value_str: &str) -> FilterRule {
         "favorite" => FilterRule::Favorite {
             value: value_str == "true",
         },
+        "watchlist" => FilterRule::Watchlist {
+            value: value_str == "true",
+        },
         "played" => FilterRule::Played {
+            value: value_str == "true",
+        },
+        "upcoming" => FilterRule::Upcoming {
             value: value_str == "true",
         },
         _ => FilterRule::Genre {
@@ -758,6 +777,7 @@ pub fn FilterRuleRow(
     rule: FilterRule,
     rules: Signal<Vec<FilterRule>>,
     #[props(default)] allowed_fields: Vec<&'static str>,
+    #[props(default)] hidden_fields: Vec<&'static str>,
 ) -> Element {
     let app_state = use_context::<AppState>();
     let (field_val, op_val, value_val) = rule_to_raw(&rule);
@@ -869,10 +889,12 @@ pub fn FilterRuleRow(
     let is_trailer = field_val == "has_trailer";
     let is_parental_rating = field_val == "parental_rating";
     let is_catalog = field_val == "catalog";
-    let is_favorite = field_val == "favorite";
-    let is_watched = field_val == "played";
+    // Yes/No fields: one rule per field, no operator.
+    let boolean_field = ["favorite", "watchlist", "played", "upcoming"]
+        .into_iter()
+        .find(|field| *field == field_val);
     let is_media_kind = field_val == "media_kind";
-    let hide_operator = is_trailer || is_parental_rating || is_favorite || is_watched;
+    let hide_operator = is_trailer || is_parental_rating || boolean_field.is_some();
 
     let fv1 = field_val.clone();
     let fv2 = field_val.clone();
@@ -921,8 +943,12 @@ pub fn FilterRuleRow(
             .collect()
     };
 
+    let current_field = field_val.clone();
     let show_field = move |key: &'static str| {
-        allowed_fields.is_empty() || allowed_fields.contains(&key)
+        (allowed_fields.is_empty() || allowed_fields.contains(&key))
+            // A hidden field stays selectable on a rule that already uses it,
+            // so an old rule doesn't silently show as another field.
+            && (!hidden_fields.contains(&key) || current_field == key)
     };
 
     let field_style = if hide_operator {
@@ -963,7 +989,9 @@ pub fn FilterRuleRow(
                 // stay visible everywhere else they'd otherwise appear.
                 if show_field("collection_id")   { option { value: "collection_id",    selected: field_val == "collection_id",    { field_label("collection_id") } } }
                 if show_field("favorite")        { option { value: "favorite",         selected: field_val == "favorite",         { field_label("favorite") } } }
+                if show_field("watchlist")       { option { value: "watchlist",        selected: field_val == "watchlist",        { field_label("watchlist") } } }
                 if show_field("played")         { option { value: "played",          selected: field_val == "played",          { field_label("played") } } }
+                if show_field("upcoming")        { option { value: "upcoming",         selected: field_val == "upcoming",         { field_label("upcoming") } } }
                 if show_field("media_kind")      { option { value: "media_kind",       selected: field_val == "media_kind",       { field_label("media_kind") } } }
             }
             if !hide_operator {
@@ -1057,27 +1085,14 @@ pub fn FilterRuleRow(
                     rules,
                     value_labels: Some(collection_options),
                 }
-            } else if is_favorite {
+            } else if let Some(field) = boolean_field {
                 select {
                     class: "select-input",
                     style: "flex:2 1 130px;min-width:130px",
                     value: "{value_val}",
                     onchange: move |e| {
                         if let Some(row) = rules.write().get_mut(idx) {
-                            *row = raw_to_rule("favorite", "", &e.value());
-                        }
-                    },
-                    option { value: "true",  selected: value_val == "true",  "Yes" }
-                    option { value: "false", selected: value_val == "false", "No" }
-                }
-            } else if is_watched {
-                select {
-                    class: "select-input",
-                    style: "flex:2 1 130px;min-width:130px",
-                    value: "{value_val}",
-                    onchange: move |e| {
-                        if let Some(row) = rules.write().get_mut(idx) {
-                            *row = raw_to_rule("played", "", &e.value());
+                            *row = raw_to_rule(field, "", &e.value());
                         }
                     },
                     option { value: "true",  selected: value_val == "true",  "Yes" }
@@ -1159,6 +1174,7 @@ fn FilterGroupRow(
     group: FilterGroup,
     groups: Signal<Vec<FilterGroup>>,
     #[props(default)] allowed_fields: Vec<&'static str>,
+    #[props(default)] hidden_fields: Vec<&'static str>,
 ) -> Element {
     let default_new_rule = if let Some(&first) = allowed_fields.first() {
         let default_op = ops_for_field(first)
@@ -1251,6 +1267,7 @@ fn FilterGroupRow(
                             rule: rule.clone(),
                             rules,
                             allowed_fields: allowed_fields.clone(),
+                            hidden_fields: hidden_fields.clone(),
                         }
                     }
                 }
@@ -1274,6 +1291,8 @@ pub fn FilterRuleEditor(
     match_mode: Signal<FilterMatchMode>,
     groups: Signal<Vec<FilterGroup>>,
     #[props(default)] allowed_fields: Vec<&'static str>,
+    #[props(default)] hidden_fields: Vec<&'static str>,
+    #[props(default = "Media Filters")] title: &'static str,
 ) -> Element {
     let has_multiple = groups
         .read()
@@ -1285,7 +1304,7 @@ pub fn FilterRuleEditor(
 
             // Header: title + group combiner (only shown when >1 group)
             div { style: "display:flex;align-items:center;justify-content:space-between;margin-bottom:10px",
-                label { class: "field-label", style: "margin:0", "Media Filters" }
+                label { class: "field-label", style: "margin:0", "{title}" }
                 if has_multiple {
                     div { style: "display:flex;align-items:center;gap:6px",
                         span { style: "font-size:0.8rem;color:var(--text-muted)", "Combine groups" }
@@ -1312,6 +1331,7 @@ pub fn FilterRuleEditor(
                         group,
                         groups,
                         allowed_fields: allowed_fields.clone(),
+                        hidden_fields: hidden_fields.clone(),
                     }
                 }
             }
@@ -1324,6 +1344,51 @@ pub fn FilterRuleEditor(
                     groups.write().push(FilterGroup::default());
                 },
                 "+ Add group"
+            }
+        }
+    }
+}
+
+/// A flat list of collection rules ("collection is / is not ..."). Unlike media
+/// filters these never touch media items. For a user policy the server reads
+/// every collection rule regardless of grouping, so one flat list is enough.
+#[component]
+pub fn CollectionRuleEditor(
+    rules: Signal<Vec<FilterRule>>,
+    hint: &'static str,
+) -> Element {
+    let default_op = ops_for_field("collection_id")
+        .first()
+        .map(|(v, _)| *v)
+        .unwrap_or("");
+    rsx! {
+        div {
+            style: "background:var(--bg);border:1px solid var(--border);border-left:3px solid var(--info);border-radius:8px;padding:12px 14px",
+            label { class: "field-label", style: "margin:0 0 4px", "Collection Filters" }
+            p { class: "field-hint", style: "margin:0 0 10px", "{hint}" }
+            div { style: "display:flex;flex-direction:column;gap:0",
+                for (idx, rule) in rules.read().iter().enumerate() {
+                    div { key: "{idx}",
+                        if idx > 0 {
+                            div { style: "height:1px;background:var(--border);margin:6px 0;opacity:0.5" }
+                        }
+                        FilterRuleRow {
+                            idx,
+                            rule: rule.clone(),
+                            rules,
+                            allowed_fields: vec!["collection_id"],
+                        }
+                    }
+                }
+            }
+            button {
+                r#type: "button",
+                class: "btn btn-ghost",
+                style: "font-size:0.82rem;margin-top:6px",
+                onclick: move |_| {
+                    rules.write().push(raw_to_rule("collection_id", default_op, ""));
+                },
+                "+ Add rule"
             }
         }
     }

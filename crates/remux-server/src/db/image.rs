@@ -53,6 +53,20 @@ impl MediaImage {
         Ok(MediaImages::from(rows))
     }
 
+    /// The image with this id, which is also its tag in item responses.
+    pub async fn get_by_id(
+        db: &SqlitePool,
+        id: &Uuid,
+    ) -> Result<Option<Self>, sqlx::Error> {
+        sqlx::query_as::<_, Self>(
+            "SELECT id, media_id, image_type, image_index, path, width, height \
+             FROM media_images WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(db)
+        .await
+    }
+
     /// Batch-load images for a set of media IDs.
     pub async fn get_for_media_ids(
         db: &SqlitePool,
@@ -61,19 +75,23 @@ impl MediaImage {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut qb = sqlx::QueryBuilder::new(
-            "SELECT id, media_id, image_type, image_index, path, width, height \
-             FROM media_images WHERE media_id IN (",
-        );
-        let mut sep = qb.separated(", ");
-        for id in ids {
-            sep.push_bind(id);
+        let mut rows = Vec::new();
+        for chunk in ids.chunks(super::media::SQLITE_VAR_LIMIT) {
+            let mut qb = sqlx::QueryBuilder::new(
+                "SELECT id, media_id, image_type, image_index, path, width, height \
+                 FROM media_images WHERE media_id IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(id);
+            }
+            qb.push(") ORDER BY media_id, image_type, image_index");
+            rows.extend(
+                qb.build_query_as::<Self>()
+                    .fetch_all(db)
+                    .await?,
+            );
         }
-        qb.push(") ORDER BY media_id, image_type, image_index");
-        let rows = qb
-            .build_query_as::<Self>()
-            .fetch_all(db)
-            .await?;
         let mut flat: HashMap<Uuid, Vec<Self>> = HashMap::new();
         for row in rows {
             flat.entry(row.media_id)

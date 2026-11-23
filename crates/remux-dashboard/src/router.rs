@@ -17,12 +17,10 @@ pub enum Route {
     LibraryRoute,
     #[route("/content/iptv")]
     IptvRoute,
+    #[route("/streaming/general")]
+    StreamingGeneralRoute,
     #[route("/streaming/groups")]
     StreamingGroupsRoute,
-    #[route("/streaming/probing")]
-    StreamingProbingRoute,
-    #[route("/streaming/p2p")]
-    StreamingP2pRoute,
     #[route("/settings/general")]
     SettingsGeneralRoute,
     #[route("/settings/playback")]
@@ -51,6 +49,8 @@ pub enum Route {
     DevicesRoute,
     #[route("/activity")]
     ActivityRoute,
+    #[route("/logs")]
+    LogsRoute,
     #[end_layout]
     #[route("/:..segments")]
     NotFound { segments: Vec<String> },
@@ -81,21 +81,15 @@ pub(crate) fn IptvRoute() -> Element {
 }
 
 #[component]
+pub(crate) fn StreamingGeneralRoute() -> Element {
+    let app_state = use_context::<AppState>();
+    rsx! { StreamingGeneralSettingsPage { app_state } }
+}
+
+#[component]
 pub(crate) fn StreamingGroupsRoute() -> Element {
     let app_state = use_context::<AppState>();
     rsx! { StreamGroupsCard { app_state } }
-}
-
-#[component]
-pub(crate) fn StreamingProbingRoute() -> Element {
-    let app_state = use_context::<AppState>();
-    rsx! { ProbeSettingsCard { app_state } }
-}
-
-#[component]
-pub(crate) fn StreamingP2pRoute() -> Element {
-    let app_state = use_context::<AppState>();
-    rsx! { P2pSettingsCard { app_state } }
 }
 
 #[component]
@@ -180,6 +174,12 @@ pub(crate) fn DevicesRoute() -> Element {
 pub(crate) fn ActivityRoute() -> Element {
     let app_state = use_context::<AppState>();
     rsx! { ActivityCard { app_state } }
+}
+
+#[component]
+pub(crate) fn LogsRoute() -> Element {
+    let app_state = use_context::<AppState>();
+    rsx! { LogsPage { app_state } }
 }
 
 #[component]

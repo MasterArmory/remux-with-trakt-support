@@ -4,6 +4,7 @@ use crate::{
 };
 use dioxus::prelude::*;
 use gloo_storage::{LocalStorage, Storage};
+use remux_sdks::remux::DefaultWebClient;
 
 #[component]
 pub(crate) fn NavItem(
@@ -100,9 +101,8 @@ pub fn DashboardLayout() -> Element {
         Route::AddonsRoute => "Addons",
         Route::LibraryRoute => "Library",
         Route::IptvRoute => "IPTV",
+        Route::StreamingGeneralRoute => "Streaming General",
         Route::StreamingGroupsRoute => "Stream Groups",
-        Route::StreamingProbingRoute => "Probing",
-        Route::StreamingP2pRoute => "P2P",
         Route::SettingsGeneralRoute => "General",
         Route::SettingsPlaybackRoute => "Playback",
         Route::SettingsSearchRoute => "Search",
@@ -117,6 +117,7 @@ pub fn DashboardLayout() -> Element {
         Route::TasksRoute => "Tasks",
         Route::DevicesRoute => "Devices",
         Route::ActivityRoute => "Activity",
+        Route::LogsRoute => "Logs",
         Route::NotFound { .. } => "",
     };
 
@@ -152,6 +153,11 @@ pub fn DashboardLayout() -> Element {
                         active: route == Route::TasksRoute,
                         on_click: move |_| { navigator().push(Route::TasksRoute); sidebar_open.set(false); },
                     }
+                    NavItem {
+                        label: "Logs",
+                        active: route == Route::LogsRoute,
+                        on_click: move |_| { navigator().push(Route::LogsRoute); sidebar_open.set(false); },
+                    }
 
                     div { class: "nav-divider" }
 
@@ -172,21 +178,16 @@ pub fn DashboardLayout() -> Element {
 
                     SidebarGroup {
                         label: "Streaming",
-                        active: matches!(route, Route::StreamingGroupsRoute | Route::StreamingProbingRoute | Route::StreamingP2pRoute),
+                        active: matches!(route, Route::StreamingGeneralRoute | Route::StreamingGroupsRoute),
+                        NavSubItem {
+                            label: "General",
+                            active: route == Route::StreamingGeneralRoute,
+                            on_click: move |_| { navigator().push(Route::StreamingGeneralRoute); sidebar_open.set(false); },
+                        }
                         NavSubItem {
                             label: "Groups",
                             active: route == Route::StreamingGroupsRoute,
                             on_click: move |_| { navigator().push(Route::StreamingGroupsRoute); sidebar_open.set(false); },
-                        }
-                        NavSubItem {
-                            label: "Probing",
-                            active: route == Route::StreamingProbingRoute,
-                            on_click: move |_| { navigator().push(Route::StreamingProbingRoute); sidebar_open.set(false); },
-                        }
-                        NavSubItem {
-                            label: "P2P",
-                            active: route == Route::StreamingP2pRoute,
-                            on_click: move |_| { navigator().push(Route::StreamingP2pRoute); sidebar_open.set(false); },
                         }
                     }
 
@@ -283,11 +284,13 @@ pub fn DashboardLayout() -> Element {
                 }
 
                 div { class: "sidebar-footer",
-                    a {
-                        class: "btn btn-ghost",
-                        style: "width:100%;margin-bottom:8px",
-                        href: "/",
-                        "Jellyfin Web"
+                    for client in DefaultWebClient::ALL {
+                        a {
+                            class: "btn btn-ghost",
+                            style: "width:100%;margin-bottom:8px",
+                            href: client.path(),
+                            "{client.label()}"
+                        }
                     }
                     button {
                         class: "btn btn-ghost",

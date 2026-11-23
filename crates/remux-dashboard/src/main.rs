@@ -112,8 +112,6 @@ fn App() -> Element {
 
     rsx! {
         document::Link { rel: "icon", r#type: "image/x-icon", href: FAVICON }
-        document::Link { rel: "stylesheet", href: TAILWIND_CSS }
-        document::Link { rel: "stylesheet", href: THEME_CSS }
         {match *wizard_needed.read() {
             None => rsx! {
                 div { class: "login-page",

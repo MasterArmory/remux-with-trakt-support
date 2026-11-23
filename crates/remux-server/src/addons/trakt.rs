@@ -242,6 +242,12 @@ fn playback_events() -> Vec<MediaTrackerEventKind> {
     ]
 }
 
+fn default_events() -> Vec<MediaTrackerEventKind> {
+    let mut events = playback_events();
+    events.push(MediaTrackerEventKind::MarkPlayed);
+    events
+}
+
 fn map_error(err: ClientError) -> MediaTrackerError {
     match err {
         ClientError::Unauthorized => {
@@ -509,12 +515,17 @@ impl MediaTrackerAddon for TraktAddon {
             auth_flow: AuthFlow::OAuthDeviceCode,
             connect_fields: Vec::new(),
             supported_events: all_events(),
-            // Import is GET-only. Do not push mark_played/history or a
-            // remux apply will rewrite Trakt (2026-09-15 overwrite).
-            default_event_filter: playback_events(),
+            // History import stays GET-only: the pull applies watched
+            // state through the DB layer and never emits mark events, so
+            // an import cannot echo back and rewrite Trakt (the
+            // 2026-09-15 overwrite). Mark events only originate from
+            // client actions, so MarkPlayed is safe to push. MarkUnplayed
+            // stays unforwarded: a client unmark must not delete Trakt
+            // history.
+            default_event_filter: default_events(),
             history_import: true,
             progress_import: true,
-            watch_state_sync: SyncDirection::Pull,
+            watch_state_sync: SyncDirection::Both,
             favorites: SyncDirection::Push,
             ratings: SyncDirection::Both,
             watchlist: SyncDirection::Both,
@@ -1179,11 +1190,16 @@ mod tests {
         assert!(declared.history_import);
         assert!(declared.supports(MediaTrackerEventKind::PlaybackStop));
         assert_eq!(declared.watchlist, SyncDirection::Both);
-        assert_eq!(declared.watch_state_sync, SyncDirection::Pull);
+        assert_eq!(declared.watch_state_sync, SyncDirection::Both);
+        assert!(
+            declared
+                .default_event_filter
+                .contains(&MediaTrackerEventKind::MarkPlayed)
+        );
         assert!(
             !declared
                 .default_event_filter
-                .contains(&MediaTrackerEventKind::MarkPlayed)
+                .contains(&MediaTrackerEventKind::MarkUnplayed)
         );
     }
 

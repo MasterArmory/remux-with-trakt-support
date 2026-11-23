@@ -418,7 +418,7 @@ pub async fn apply_remote_watches(
                         .unwrap_or(10_000_000)
                 });
             db::UserMediaState::update_playback(
-                &ctx.db, &user, &media, ticks, None, None, None,
+                &ctx.db, &user, &media, ticks, None, None, None, None,
             )
             .await?;
             applied += 1;
@@ -427,7 +427,7 @@ pub async fn apply_remote_watches(
             .filter(|t| *t >= 10_000)
         {
             db::UserMediaState::update_playback(
-                &ctx.db, &user, &media, ticks, None, None, None,
+                &ctx.db, &user, &media, ticks, None, None, None, None,
             )
             .await?;
             applied += 1;

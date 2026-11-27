@@ -184,7 +184,7 @@ pub(crate) struct StreamMeta<'a> {
     pub channel_layout: Option<&'a str>,
     pub width: Option<i64>,
     pub height: Option<i64>,
-    pub video_range: Option<&'a api::VideoRange>,
+    pub video_range_type: Option<&'a api::VideoRangeType>,
     pub is_default: bool,
     pub is_forced: bool,
     pub is_external: bool,
@@ -261,6 +261,24 @@ pub(crate) fn display_title_audio(m: &StreamMeta) -> Option<String> {
     }
 }
 
+/// Short dynamic-range label for a video version's title. SDR (and an
+/// unknown range) is left out, so only HDR versions carry a label.
+fn video_range_label(range: &api::VideoRangeType) -> Option<&'static str> {
+    match range {
+        api::VideoRangeType::Dovi
+        | api::VideoRangeType::DoviWithHdr10
+        | api::VideoRangeType::DoviWithHlg
+        | api::VideoRangeType::DoviWithSdr
+        | api::VideoRangeType::DoviWithEl
+        | api::VideoRangeType::DoviWithHdr10Plus
+        | api::VideoRangeType::DoviWithElHdr10Plus => Some("DV"),
+        api::VideoRangeType::Hdr10 => Some("HDR10"),
+        api::VideoRangeType::Hdr10Plus => Some("HDR10+"),
+        api::VideoRangeType::Hlg => Some("HLG"),
+        api::VideoRangeType::Sdr | api::VideoRangeType::Other => None,
+    }
+}
+
 pub(crate) fn display_title_video(m: &StreamMeta) -> Option<String> {
     let mut attrs: Vec<String> = vec![];
 
@@ -270,10 +288,11 @@ pub(crate) fn display_title_video(m: &StreamMeta) -> Option<String> {
     if let Some(codec) = m.codec {
         attrs.push(codec.to_ascii_uppercase());
     }
-    if let Some(range) = m.video_range {
-        if *range != api::VideoRange::Other {
-            attrs.push(format!("{:?}", range));
-        }
+    if let Some(range) = m
+        .video_range_type
+        .and_then(video_range_label)
+    {
+        attrs.push(range.to_string());
     }
 
     if let Some(title) = m.title {
@@ -373,6 +392,8 @@ struct FfprobeStream {
     avg_frame_rate: Option<String>,
     r_frame_rate: Option<String>,
     color_transfer: Option<String>,
+    color_space: Option<String>,
+    color_primaries: Option<String>,
     channels: Option<i64>,
     channel_layout: Option<String>,
     sample_rate: Option<String>,
@@ -389,10 +410,34 @@ struct FfprobeStream {
 
 #[derive(Deserialize)]
 struct FfprobeSideData {
+    side_data_type: Option<String>,
     rotation: Option<i64>,
+    // The "DOVI configuration record": from the dvcC/dvvC box of an MP4 or
+    // the block addition mapping of a Matroska file.
+    dv_version_major: Option<i64>,
+    dv_version_minor: Option<i64>,
+    dv_profile: Option<i64>,
+    dv_level: Option<i64>,
+    rpu_present_flag: Option<i64>,
+    el_present_flag: Option<i64>,
+    bl_present_flag: Option<i64>,
+    dv_bl_signal_compatibility_id: Option<i64>,
 }
 
 impl FfprobeStream {
+    fn dolby_vision(&self) -> Option<&FfprobeSideData> {
+        self.side_data_list
+            .iter()
+            .find(|data| {
+                data.side_data_type
+                    .as_deref()
+                    == Some("DOVI configuration record")
+                    || data
+                        .dv_profile
+                        .is_some()
+            })
+    }
+
     fn rotation(&self) -> Option<i64> {
         self.side_data_list
             .iter()
@@ -879,19 +924,35 @@ pub fn probe_media_with(
                     .forced
                     != 0;
 
-                // Detect HDR type from color_transfer reported by ffprobe.
-                let (video_range, video_range_type) = match s
-                    .color_transfer
-                    .as_deref()
-                {
-                    Some("smpte2084") => {
-                        (api::VideoRange::Hdr, api::VideoRangeType::Hdr10)
-                    }
-                    Some("arib-std-b67") => {
-                        (api::VideoRange::Hdr, api::VideoRangeType::Hlg)
-                    }
-                    _ => (api::VideoRange::Sdr, api::VideoRangeType::Sdr),
+                // The range from the colour transfer and the Dolby Vision
+                // configuration, as Jellyfin names it.
+                let dolby_vision = s.dolby_vision();
+                let colour = api::MediaStream {
+                    type_: api::MediaStreamType::Video,
+                    codec_tag: s
+                        .codec_tag_string
+                        .clone(),
+                    color_transfer: s
+                        .color_transfer
+                        .clone(),
+                    color_space: s
+                        .color_space
+                        .clone(),
+                    color_primaries: s
+                        .color_primaries
+                        .clone(),
+                    dv_version_major: dolby_vision.and_then(|dv| dv.dv_version_major),
+                    dv_version_minor: dolby_vision.and_then(|dv| dv.dv_version_minor),
+                    dv_profile: dolby_vision.and_then(|dv| dv.dv_profile),
+                    dv_level: dolby_vision.and_then(|dv| dv.dv_level),
+                    rpu_present_flag: dolby_vision.and_then(|dv| dv.rpu_present_flag),
+                    el_present_flag: dolby_vision.and_then(|dv| dv.el_present_flag),
+                    bl_present_flag: dolby_vision.and_then(|dv| dv.bl_present_flag),
+                    dv_bl_signal_compatibility_id: dolby_vision
+                        .and_then(|dv| dv.dv_bl_signal_compatibility_id),
+                    ..Default::default()
                 };
+                let (video_range, video_range_type) = colour.video_color_range();
 
                 let meta = StreamMeta {
                     language,
@@ -907,7 +968,7 @@ pub fn probe_media_with(
                     height: s
                         .height
                         .and_then(nonzero),
-                    video_range: Some(&video_range),
+                    video_range_type: Some(&video_range_type),
                     is_default,
                     is_forced,
                     is_external: false,
@@ -972,6 +1033,17 @@ pub fn probe_media_with(
                     display_title: display_title_video(&meta),
                     language: language.map(str::to_string),
                     title: None,
+                    color_transfer: colour.color_transfer,
+                    color_space: colour.color_space,
+                    color_primaries: colour.color_primaries,
+                    dv_version_major: colour.dv_version_major,
+                    dv_version_minor: colour.dv_version_minor,
+                    dv_profile: colour.dv_profile,
+                    dv_level: colour.dv_level,
+                    rpu_present_flag: colour.rpu_present_flag,
+                    el_present_flag: colour.el_present_flag,
+                    bl_present_flag: colour.bl_present_flag,
+                    dv_bl_signal_compatibility_id: colour.dv_bl_signal_compatibility_id,
                     ..Default::default()
                 });
                 video_idx += 1;
@@ -1041,7 +1113,7 @@ pub fn probe_media_with(
                     channel_layout,
                     width: None,
                     height: None,
-                    video_range: None,
+                    video_range_type: None,
                     is_default,
                     is_forced,
                     is_external: false,
@@ -1107,14 +1179,24 @@ pub fn probe_media_with(
                     .disposition
                     .default
                     != 0;
+                // The title itself stays unread (see above); it only adds the
+                // forced and hearing-impaired flags a release names there but
+                // left unset.
+                let title = s
+                    .tags
+                    .get("title")
+                    .map(String::as_str);
                 let is_forced = s
                     .disposition
                     .forced
-                    != 0;
+                    != 0
+                    || title.is_some_and(api::MediaStream::title_marks_forced);
                 let is_hearing_impaired = s
                     .disposition
                     .hearing_impaired
-                    != 0;
+                    != 0
+                    || title
+                        .is_some_and(api::MediaStream::title_marks_hearing_impaired);
 
                 let meta = StreamMeta {
                     language,
@@ -1124,7 +1206,7 @@ pub fn probe_media_with(
                     channel_layout: None,
                     width: None,
                     height: None,
-                    video_range: None,
+                    video_range_type: None,
                     is_default,
                     is_forced,
                     is_external: false,
@@ -1521,6 +1603,31 @@ fn select_candidates(
         .collect()
 }
 
+/// Whether ffprobe refused the stream because it is an HLS master playlist
+/// with `#EXT-X-START` before its variants. RFC 8216 allows that tag in both
+/// playlist types, but ffmpeg 8.1 and 9.0 count it as a media playlist tag
+/// and then reject the variants as "Master Playlist tag found in a Media
+/// Playlist". Players open such playlists fine, so a live stream like this is
+/// handed to the client (`ProbeOrigin::Passthrough`).
+///
+/// Fixed upstream in ffmpeg 9.1:
+/// https://github.com/FFmpeg/FFmpeg/commit/8191fa0b8c
+/// Remove this, and the passthrough it enables, once the bundled
+/// jellyfin-ffmpeg includes that commit.
+pub(crate) fn is_rejected_master_playlist(error: &axum_anyhow::ApiError) -> bool {
+    error
+        .error()
+        .is_some_and(|error| {
+            error
+                .chain()
+                .any(|cause| {
+                    cause
+                        .to_string()
+                        .contains("Master Playlist tag found in a Media Playlist")
+                })
+        })
+}
+
 /// Probe a stream URL, retrying with the next matching candidate on failure.
 ///
 /// Returns a 500 error if all candidates fail to probe.
@@ -1563,6 +1670,9 @@ where
         .collect();
     let total_available = probe_pool.len();
     let mut attempts = 0usize;
+    // Why the requested stream itself failed, kept as the cause of the
+    // final error (see `is_rejected_master_playlist`).
+    let mut primary_error: Option<anyhow::Error> = None;
 
     for (stream, url_opt) in all_to_try {
         let is_retry = stream.id != primary.id;
@@ -1660,6 +1770,9 @@ where
             }
             Ok(Ok(Err(e))) => {
                 warn!(url = %redact_url(&url), error = %e, "probe failed");
+                if !is_retry {
+                    primary_error = Some(e);
+                }
             }
             Ok(Err(e)) => {
                 warn!(url = %redact_url(&url), error = %e, "probe task panicked");
@@ -1670,16 +1783,39 @@ where
         }
     }
 
-    Err(anyhow!(
+    let failed = format!(
         "all probe attempts failed for '{}' (tried {attempts} of {total_available} streams)",
         primary.full_title()
-    ))
+    );
+    Err(match primary_error {
+        Some(error) => error.context(failed),
+        None => anyhow!(failed),
+    })
     .context_internal("stream probe failed — no usable streams found")
 }
 
 #[cfg(test)]
 mod probe_tests {
     use super::*;
+
+    #[test]
+    fn only_ffmpegs_master_playlist_rejection_counts() {
+        let api_error = |error: anyhow::Error| -> axum_anyhow::ApiError {
+            Err::<(), _>(error)
+                .context_internal("stream probe failed — no usable streams found")
+                .unwrap_err()
+        };
+        let rejected = anyhow!(
+            "ffprobe failed for https://content.uplynk.com/…: [hls @ 0x1] Master Playlist tag found in a Media Playlist"
+        )
+        .context("all probe attempts failed for 'ABC' (tried 1 of 1 streams)");
+        assert!(is_rejected_master_playlist(&api_error(rejected)));
+        let unreachable = anyhow!(
+            "ffprobe failed for https://live.example/…: Failed to resolve hostname live.example"
+        )
+        .context("all probe attempts failed for 'ABC' (tried 1 of 1 streams)");
+        assert!(!is_rejected_master_playlist(&api_error(unreachable)));
+    }
 
     #[test]
     fn media_stream_always_reports_its_required_fields() {
@@ -1715,6 +1851,40 @@ mod probe_tests {
         assert_eq!(bit_depth_from_pix_fmt("yuv420p"), Some(8));
         assert_eq!(bit_depth_from_pix_fmt("yuvj420p"), Some(8));
         assert_eq!(bit_depth_from_pix_fmt(""), None);
+    }
+
+    #[test]
+    fn display_title_video_names_the_dynamic_range_after_the_codec() {
+        let title = |range| {
+            display_title_video(&StreamMeta {
+                codec: Some("hevc"),
+                width: Some(3840),
+                height: Some(2160),
+                video_range_type: Some(&range),
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            title(api::VideoRangeType::Dovi).as_deref(),
+            Some("4K HEVC DV")
+        );
+        assert_eq!(
+            title(api::VideoRangeType::DoviWithHdr10).as_deref(),
+            Some("4K HEVC DV")
+        );
+        assert_eq!(
+            title(api::VideoRangeType::Hdr10).as_deref(),
+            Some("4K HEVC HDR10")
+        );
+        assert_eq!(
+            title(api::VideoRangeType::Hdr10Plus).as_deref(),
+            Some("4K HEVC HDR10+")
+        );
+        assert_eq!(
+            title(api::VideoRangeType::Hlg).as_deref(),
+            Some("4K HEVC HLG")
+        );
+        assert_eq!(title(api::VideoRangeType::Sdr).as_deref(), Some("4K HEVC"));
     }
 
     #[test]
@@ -1840,6 +2010,126 @@ mod probe_tests {
                 .iter()
                 .all(|s| s.index != 1)
         );
+    }
+
+    #[test]
+    fn a_subtitle_titled_forced_or_sdh_gets_that_flag_without_it_set() {
+        // Needs ffmpeg/ffprobe on PATH; skip where they aren't.
+        let ffmpeg = crate::tools::ffmpeg();
+        if std::process::Command::new(&ffmpeg)
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let srt = dir
+            .path()
+            .join("sub.srt");
+        std::fs::write(&srt, "1\n00:00:00,000 --> 00:00:01,000\nHi\n").unwrap();
+        let mkv = dir
+            .path()
+            .join("in.mkv");
+        let status = std::process::Command::new(&ffmpeg)
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i", "anullsrc", "-i"])
+            .arg(&srt)
+            .arg("-i")
+            .arg(&srt)
+            .arg("-i")
+            .arg(&srt)
+            .args([
+                "-map",
+                "0:a",
+                "-map",
+                "1:s",
+                "-map",
+                "2:s",
+                "-map",
+                "3:s",
+                "-t",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+                "-c:s",
+                "srt",
+                "-metadata:s:s:0",
+                "title=[SRT] ENG Forced",
+                "-metadata:s:s:0",
+                "language=eng",
+                "-metadata:s:s:1",
+                "title=[SRT] ENG",
+                "-metadata:s:s:1",
+                "language=eng",
+                "-metadata:s:s:2",
+                "title=[SRT] ENG SDH",
+                "-metadata:s:s:2",
+                "language=eng",
+            ])
+            .arg(&mkv)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let (info, _) = probe_media(
+            mkv.to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let subtitles: Vec<_> = info
+            .media_streams
+            .iter()
+            .filter(|s| s.type_ == api::MediaStreamType::Subtitle)
+            .map(|s| {
+                (
+                    s.is_forced,
+                    s.is_hearing_impaired,
+                    s.display_title
+                        .as_deref(),
+                    s.title
+                        .as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            subtitles,
+            [
+                (true, false, Some("English - Forced - SRT"), None),
+                (false, false, Some("English - SRT"), None),
+                (false, true, Some("English - Hearing Impaired - SRT"), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn ffprobe_stream_reads_the_dolby_vision_configuration_record() {
+        let stream: FfprobeStream = serde_json::from_value(serde_json::json!({
+            "index": 0,
+            "codec_type": "video",
+            "codec_name": "hevc",
+            "color_transfer": "smpte2084",
+            "color_space": "bt2020nc",
+            "color_primaries": "bt2020",
+            "side_data_list": [{
+                "side_data_type": "DOVI configuration record",
+                "dv_version_major": 1,
+                "dv_version_minor": 0,
+                "dv_profile": 8,
+                "dv_level": 6,
+                "rpu_present_flag": 1,
+                "el_present_flag": 0,
+                "bl_present_flag": 1,
+                "dv_bl_signal_compatibility_id": 1,
+                "dv_md_compression": "none"
+            }]
+        }))
+        .expect("ffprobe stream");
+        let dolby_vision = stream
+            .dolby_vision()
+            .expect("configuration record");
+        assert_eq!(dolby_vision.dv_profile, Some(8));
+        assert_eq!(dolby_vision.dv_bl_signal_compatibility_id, Some(1));
+        assert_eq!(stream.rotation(), None);
     }
 
     #[test]

@@ -3581,6 +3581,58 @@ impl Media {
             .collect()
     }
 
+    /// Drops a movie or series that repeats an earlier one's title and year
+    /// with ids that can't tell them apart: TMDB's search lists no IMDb id
+    /// and a Stremio addon's no TMDB id, so `dedupe_by_identity` sees two
+    /// titles where there is one. Two with different ids for the same
+    /// provider stay apart (two 2010 films called Frozen), as do any without
+    /// a year. The first, from the higher-priority addon, is kept as it is.
+    pub fn dedupe_by_title_year(items: Vec<Media>) -> Vec<Media> {
+        type Key = (std::mem::Discriminant<MediaKind>, String, i32);
+        let key = |m: &Media| -> Option<Key> {
+            if !matches!(m.kind, MediaKind::Movie | MediaKind::Series) {
+                return None;
+            }
+            let year = m
+                .released_at?
+                .year();
+            Some((
+                std::mem::discriminant(&m.kind),
+                m.title
+                    .trim()
+                    .to_lowercase(),
+                year,
+            ))
+        };
+        // Per kept item: its ids, and those of every item folded into it.
+        let mut kept: Vec<(Media, Vec<(&'static str, IdValue)>)> = Vec::new();
+        for item in items {
+            let ids = Self::external_id_fields(&item.kind, &item.external_ids);
+            let duplicate_of = key(&item).and_then(|k| {
+                kept.iter()
+                    .position(|(other, other_ids)| {
+                        key(other).as_ref() == Some(&k)
+                            && !ids
+                                .iter()
+                                .any(|(path, value)| {
+                                    other_ids
+                                        .iter()
+                                        .any(|(p, v)| p == path && v != value)
+                                })
+                    })
+            });
+            match duplicate_of {
+                Some(i) => kept[i]
+                    .1
+                    .extend(ids),
+                None => kept.push((item, ids)),
+            }
+        }
+        kept.into_iter()
+            .map(|(m, _)| m)
+            .collect()
+    }
+
     pub async fn find_by_external_ids(
         db: &SqlitePool,
         kind: &MediaKind,
@@ -9678,13 +9730,14 @@ fn upcoming_is_episode_level(
 }
 
 /// SQL for "this episode is the first not-yet-aired one of a series `user_id`
-/// has started". Once an episode has aired it leaves the list (it is next up). Without a user nothing has been started, so it matches
-/// nothing.
+/// follows": one they have started, or put on their watchlist or favourites.
+/// Once an episode has aired it leaves the list (it is next up). Without a
+/// user nothing is followed, so it matches nothing.
 fn upcoming_episode_sql(user_id: Option<&Uuid>) -> String {
     let Some(id) = user_id else {
         return "0".to_string();
     };
-    // Start from the series the user has started (a few hundred at most) rather
+    // Start from the series the user follows (a few hundred at most) rather
     // than from every future episode in the library: on a 3.5M-episode database
     // that took the check from ~300 ms to under 10 ms. CROSS JOIN pins the
     // user's state rows as the outer loop, whatever the planner statistics say.
@@ -9696,7 +9749,10 @@ fn upcoming_episode_sql(user_id: Option<&Uuid>) -> String {
             CROSS JOIN media seen ON seen.id = ums.media_id \
             WHERE ums.user_id = X'{0}' \
               AND (ums.play_count > 0 OR ums.playback_position > 0) \
-              AND seen.kind = 'episode') \
+              AND seen.kind = 'episode' \
+            UNION SELECT ums.media_id FROM user_media_state ums \
+            WHERE ums.user_id = X'{0}' \
+              AND (ums.watchlist = 1 OR ums.favorite = 1)) \
           AND NOT EXISTS (SELECT 1 FROM media earlier \
             WHERE earlier.kind = 'episode' \
               AND earlier.grandparent_id = media.grandparent_id \
@@ -14041,6 +14097,86 @@ mod tests {
         assert_eq!(titles, vec!["Started E3"]);
     }
 
+    /// A series on the user's watchlist or favourites is followed like one
+    /// they have started, so its next unaired episode is upcoming too.
+    #[tokio::test]
+    async fn upcoming_filter_follows_watchlisted_and_favourite_series() {
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let uid = uuid::Uuid::new_v4();
+
+        let mut series_ids = Vec::new();
+        for (series_imdb, name) in [
+            ("tt9992101", "Watchlisted"),
+            ("tt9992102", "Favourite"),
+            ("tt9992103", "Not followed"),
+        ] {
+            let mut series = media_row(MediaKind::Series, name, series_imdb);
+            series
+                .save(db)
+                .await
+                .unwrap();
+            for (n, offset) in [(1, -7), (2, 5), (3, 12)] {
+                let ext = ExternalIds {
+                    imdb: Some(
+                        NonEmptyString::try_new(format!("{series_imdb}{n}")).unwrap(),
+                    ),
+                    ..Default::default()
+                };
+                let mut ep = Media {
+                    id: uuid::Uuid::from(&MediaIdRaw {
+                        kind: MediaKind::Episode,
+                        external_ids: ext.clone(),
+                        season: Some(1),
+                        episode: Some(n),
+                    }),
+                    title: format!("{name} E{n}"),
+                    kind: MediaKind::Episode,
+                    external_ids: ext,
+                    grandparent_id: Some(series.id),
+                    parent_idx: Some(1),
+                    idx: Some(n),
+                    released_at: Some(days_from_now(offset)),
+                    ..Default::default()
+                };
+                ep.save(db)
+                    .await
+                    .unwrap();
+            }
+            series_ids.push(series.id);
+        }
+        // Nothing watched: the series is only on the watchlist or favourites.
+        sqlx::query(
+            "INSERT INTO user_media_state (user_id, media_id, watchlist) VALUES (?1, ?2, 1)",
+        )
+        .bind(uid)
+        .bind(series_ids[0])
+        .execute(db)
+        .await
+        .unwrap();
+        insert_user_state(db, uid, series_ids[1], 0, true).await;
+
+        assert_eq!(
+            upcoming_titles(db, vec![MediaKind::Episode], Some(uid), true).await,
+            vec!["Favourite E2", "Watchlisted E2"],
+        );
+        // The marks are this user's own.
+        assert!(
+            upcoming_titles(
+                db,
+                vec![MediaKind::Episode],
+                Some(uuid::Uuid::new_v4()),
+                true
+            )
+            .await
+            .is_empty()
+        );
+    }
+
     /// For a Series collection `Upcoming` is about the series, so its
     /// episodes are those of unreleased series, not upcoming episodes.
     #[tokio::test]
@@ -14651,6 +14787,58 @@ mod relation_delete_tests {
 mod dedup_tests {
     use super::*;
     use crate::{db::MediaIdRaw, integration_test::new_test_server};
+
+    /// A search for "frozen", as AIO and TMDB answer it.
+    #[test]
+    fn search_results_with_the_same_title_and_year_and_no_conflicting_ids_are_one() {
+        let movie =
+            |title: &str, year: i32, imdb: Option<&str>, tmdb: Option<i64>| Media {
+                id: Uuid::new_v4(),
+                kind: MediaKind::Movie,
+                title: title.to_string(),
+                released_at: chrono::NaiveDate::from_ymd_opt(year, 6, 1)
+                    .and_then(|d| d.and_hms_opt(0, 0, 0)),
+                external_ids: ExternalIds {
+                    imdb: imdb
+                        .and_then(|id| NonEmptyString::try_new(id.to_string()).ok()),
+                    tmdb,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+        let results = vec![
+            // In the library, with both ids.
+            movie("Frozen", 2010, Some("tt1323045"), Some(44363)),
+            // AIO, IMDb only: another film, its IMDb id differs.
+            movie("Frozen", 2010, Some("tt1611845"), None),
+            movie("Frozen Land", 2005, Some("tt0388318"), None),
+            // TMDB, TMDB only. 95174 differs from the stored film's TMDB id,
+            // so it goes with AIO's.
+            movie("Frozen", 2010, None, Some(95174)),
+            movie("frozen land ", 2005, None, Some(18279)),
+            // Same title, another year.
+            movie("Frozen", 2005, None, Some(26041)),
+            // No year: nothing to compare.
+            Media {
+                released_at: None,
+                ..movie("Frozen Land", 2005, None, Some(1))
+            },
+        ];
+        let kept: Vec<_> = Media::dedupe_by_title_year(results.clone())
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                results[0].id,
+                results[1].id,
+                results[2].id,
+                results[5].id,
+                results[6].id
+            ]
+        );
+    }
 
     /// Phase 2: a stored row richer than the incoming item must still be
     /// found. Stored has `{imdb, kitsu}`, keyed under its kitsu-derived id;

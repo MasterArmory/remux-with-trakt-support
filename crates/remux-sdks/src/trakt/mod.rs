@@ -914,6 +914,97 @@ impl Endpoint for ListItemsEndpoint {
     }
 }
 
+/// One entry of `users/likes/lists`: the liked list itself is nested under
+/// `list`; `type` discriminates when the unfiltered likes feed is used.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct LikedListEntry {
+    #[serde(default)]
+    pub liked_at: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub list: Option<TraktUserList>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LikedListsEndpoint {
+    pub page: u32,
+    pub limit: u32,
+}
+
+impl Endpoint for LikedListsEndpoint {
+    type Output = Vec<LikedListEntry>;
+
+    fn path(&self) -> String {
+        "users/likes/lists".to_string()
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        PageParams {
+            page: self.page,
+            limit: self.limit,
+        }
+    }
+}
+
+/// One movie recommendation. The API returns the movie object flattened at
+/// the top level alongside a `recommended_by` array, so the movie is
+/// captured with `#[serde(flatten)]` and `recommended_by` is ignored.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RecommendedMovie {
+    #[serde(flatten)]
+    pub movie: TraktMovie,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecommendedMoviesEndpoint {
+    pub page: u32,
+    pub limit: u32,
+}
+
+impl Endpoint for RecommendedMoviesEndpoint {
+    type Output = Vec<RecommendedMovie>;
+
+    fn path(&self) -> String {
+        "recommendations/movies".to_string()
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        PageParams {
+            page: self.page,
+            limit: self.limit,
+        }
+    }
+}
+
+/// One show recommendation; same flattened shape as [`RecommendedMovie`].
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RecommendedShow {
+    #[serde(flatten)]
+    pub show: TraktShow,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecommendedShowsEndpoint {
+    pub page: u32,
+    pub limit: u32,
+}
+
+impl Endpoint for RecommendedShowsEndpoint {
+    type Output = Vec<RecommendedShow>;
+
+    fn path(&self) -> String {
+        "recommendations/shows".to_string()
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        PageParams {
+            page: self.page,
+            limit: self.limit,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RatedEntry {
     pub rating: u8,
@@ -1175,6 +1266,176 @@ mod tests {
                 ("page".to_string(), "2".to_string()),
                 ("limit".to_string(), "100".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    fn liked_lists_endpoint_targets_the_likes_feed_and_pages() {
+        let endpoint = LikedListsEndpoint {
+            page: 3,
+            limit: 100,
+        };
+        assert_eq!(endpoint.path(), "users/likes/lists");
+        assert_eq!(endpoint.method(), Method::GET);
+        assert_eq!(
+            endpoint.query(),
+            vec![
+                ("page".to_string(), "3".to_string()),
+                ("limit".to_string(), "100".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn liked_list_entry_deserializes_the_wrapped_list() {
+        let entries: Vec<LikedListEntry> = serde_json::from_str(
+            r#"[
+                {
+                    "liked_at": "2024-05-01T12:00:00.000Z",
+                    "type": "list",
+                    "list": {
+                        "name": "Someone Else's Gems",
+                        "item_count": 7,
+                        "ids": { "trakt": 555, "slug": "someone-elses-gems" }
+                    }
+                }
+            ]"#,
+        )
+        .unwrap();
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, "list");
+        let list = entries[0]
+            .list
+            .as_ref()
+            .unwrap();
+        assert_eq!(list.name, "Someone Else's Gems");
+        assert_eq!(list.item_count, 7);
+        assert_eq!(
+            list.ids
+                .trakt,
+            Some(555)
+        );
+    }
+
+    #[test]
+    fn recommended_movies_endpoint_targets_recommendations_and_pages() {
+        let endpoint = RecommendedMoviesEndpoint {
+            page: 1,
+            limit: 100,
+        };
+        assert_eq!(endpoint.path(), "recommendations/movies");
+        assert_eq!(endpoint.method(), Method::GET);
+        assert_eq!(
+            endpoint.query(),
+            vec![
+                ("page".to_string(), "1".to_string()),
+                ("limit".to_string(), "100".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn recommended_shows_endpoint_targets_recommendations() {
+        let endpoint = RecommendedShowsEndpoint {
+            page: 2,
+            limit: 100,
+        };
+        assert_eq!(endpoint.path(), "recommendations/shows");
+        assert_eq!(endpoint.method(), Method::GET);
+    }
+
+    #[test]
+    fn recommended_movie_deserializes_the_flattened_shape() {
+        // Real payload shape from the Trakt API reference: the movie object
+        // is flattened at the top level next to `recommended_by`.
+        let entries: Vec<RecommendedMovie> = serde_json::from_str(
+            r#"[
+                {
+                    "title": "Blackfish",
+                    "year": 2013,
+                    "ids": { "trakt": 58, "slug": "blackfish-2013", "imdb": "tt2545118", "tmdb": 158999 },
+                    "recommended_by": [
+                        { "notes": "Great documentary.", "user": { "username": "justin" } }
+                    ]
+                },
+                {
+                    "title": "Inside Job",
+                    "year": 2010,
+                    "ids": { "trakt": 329, "imdb": "tt1645089", "tmdb": 44639 },
+                    "recommended_by": []
+                }
+            ]"#,
+        )
+        .unwrap();
+
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries[0]
+                .movie
+                .title
+                .as_deref(),
+            Some("Blackfish")
+        );
+        assert_eq!(
+            entries[0]
+                .movie
+                .ids
+                .trakt,
+            Some(58)
+        );
+        assert_eq!(
+            entries[0]
+                .movie
+                .ids
+                .tmdb,
+            Some(158999)
+        );
+        assert_eq!(
+            entries[1]
+                .movie
+                .ids
+                .imdb
+                .as_deref(),
+            Some("tt1645089")
+        );
+    }
+
+    #[test]
+    fn recommended_show_deserializes_the_flattened_shape() {
+        let entries: Vec<RecommendedShow> = serde_json::from_str(
+            r#"[
+                {
+                    "title": "Brooklyn Nine-Nine",
+                    "year": 2013,
+                    "ids": { "trakt": 599, "slug": "brooklyn-nine-nine", "imdb": "tt2467372", "tmdb": 48891, "tvdb": 269586 },
+                    "recommended_by": []
+                }
+            ]"#,
+        )
+        .unwrap();
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0]
+                .show
+                .title
+                .as_deref(),
+            Some("Brooklyn Nine-Nine")
+        );
+        assert_eq!(
+            entries[0]
+                .show
+                .ids
+                .trakt,
+            Some(599)
+        );
+        assert_eq!(
+            entries[0]
+                .show
+                .ids
+                .tvdb,
+            Some(269586)
         );
     }
 

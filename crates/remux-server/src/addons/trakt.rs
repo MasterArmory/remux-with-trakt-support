@@ -5,7 +5,8 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
+use tracing::warn;
 use uuid::Uuid;
 
 use super::{
@@ -24,9 +25,10 @@ use crate::{
         self, ClientError,
         trakt::{
             self, DeviceCodeEndpoint, DeviceTokenEndpoint, DeviceTokenStatus,
-            HistoryEpisodesEndpoint, LastActivitiesEndpoint, ListItemsEndpoint,
-            PlaybackEndpoint, RatedEntry, RatedEpisode, RatedMovie, RatedShow,
-            RatingsEndpoint, RatingsItems, RefreshTokenEndpoint, RevokeEndpoint,
+            HistoryEpisodesEndpoint, LastActivitiesEndpoint, LikedListsEndpoint,
+            ListItemsEndpoint, PlaybackEndpoint, RatedEntry, RatedEpisode, RatedMovie,
+            RatedShow, RatingsEndpoint, RatingsItems, RecommendedMoviesEndpoint,
+            RecommendedShowsEndpoint, RefreshTokenEndpoint, RevokeEndpoint,
             ScrobbleAction, ScrobbleBody, ScrobbleEndpoint, SyncFavoritesEndpoint,
             SyncHistoryEndpoint, SyncItems, SyncRatingsEndpoint, SyncWatchlistEndpoint,
             TokenResponse, TraktEpisode, TraktItemIds, TraktMovie, TraktShow,
@@ -39,6 +41,15 @@ use crate::{
 };
 
 pub const DEFAULT_BASE_URL: &str = trakt::DEFAULT_BASE_URL;
+
+/// Reserved `trakt_list` provenance ids for the recommendation
+/// pseudo-lists. Real Trakt list ids are positive, so the negatives can
+/// never collide with a created or liked list.
+pub const RECOMMENDED_MOVIES_LIST_ID: i64 = -1;
+pub const RECOMMENDED_SHOWS_LIST_ID: i64 = -2;
+
+/// Upper bound on recommendations imported per kind.
+const RECOMMENDED_CAP: usize = 300;
 
 pub struct TraktPreset;
 
@@ -499,6 +510,200 @@ impl TraktAddon {
         } else {
             playback_progress_percent(position_ticks, target.runtime_ticks)
         }
+    }
+
+    /// All movie/show items of one Trakt list, in list order. Episodes and
+    /// people have no playlist home and are dropped.
+    async fn fetch_list_items(
+        &self,
+        access_token: Option<&str>,
+        provider_list_id: i64,
+    ) -> MediaTrackerResult<Vec<db::ExternalIds>> {
+        let mut items = Vec::new();
+        let mut page = 1;
+        loop {
+            let entries = self
+                .execute(
+                    access_token,
+                    ListItemsEndpoint {
+                        trakt_id: provider_list_id,
+                        page,
+                        limit: 100,
+                    },
+                )
+                .await?;
+            let short_page = entries.len() < 100;
+            items.extend(
+                entries
+                    .into_iter()
+                    .filter_map(|entry| {
+                        entry
+                            .movie
+                            .map(|movie| ids_to_external(&movie.ids))
+                            .or_else(|| {
+                                entry
+                                    .show
+                                    .map(|show| ids_to_external(&show.ids))
+                            })
+                    }),
+            );
+            if short_page {
+                break;
+            }
+            page += 1;
+        }
+        Ok(items)
+    }
+
+    /// Lists the user liked (other people's lists, mostly). Best-effort per
+    /// list: one whose items fail to load (private, deleted) is logged and
+    /// skipped rather than failing the whole pull. Ids already emitted by
+    /// the caller (the user's own lists) are skipped so a list the user
+    /// liked *and* owns is imported once.
+    async fn pull_liked_lists(
+        &self,
+        access_token: Option<&str>,
+        seen: &HashSet<i64>,
+    ) -> MediaTrackerResult<Vec<RemoteList>> {
+        let mut remote_lists = Vec::new();
+        let mut page = 1;
+        loop {
+            let entries = self
+                .execute(access_token, LikedListsEndpoint { page, limit: 100 })
+                .await?;
+            let short_page = entries.len() < 100;
+            for entry in entries {
+                let Some(list) = entry.list else {
+                    continue;
+                };
+                let Some(provider_list_id) = list
+                    .ids
+                    .trakt
+                else {
+                    continue;
+                };
+                if seen.contains(&provider_list_id) {
+                    continue;
+                }
+                match self
+                    .fetch_list_items(access_token, provider_list_id)
+                    .await
+                {
+                    Ok(items) => remote_lists.push(RemoteList {
+                        name: list.name,
+                        provider_list_id,
+                        items,
+                    }),
+                    Err(error) => {
+                        warn!(
+                            provider_list_id,
+                            %error,
+                            "Trakt liked list items failed to load, skipping list"
+                        );
+                    }
+                }
+            }
+            if short_page {
+                break;
+            }
+            page += 1;
+        }
+        Ok(remote_lists)
+    }
+
+    /// Movie recommendations as a pseudo-list. `None` when the endpoint
+    /// errors: recommendations are decoration on the real lists and must
+    /// never fail the pull.
+    async fn pull_recommended_movies(
+        &self,
+        access_token: Option<&str>,
+    ) -> Option<RemoteList> {
+        let mut items = Vec::new();
+        let mut page = 1;
+        loop {
+            let entries = match self
+                .execute(access_token, RecommendedMoviesEndpoint { page, limit: 100 })
+                .await
+            {
+                Ok(entries) => entries,
+                Err(error) => {
+                    warn!(
+                        %error,
+                        "Trakt movie recommendations pull failed, skipping"
+                    );
+                    return None;
+                }
+            };
+            let short_page = entries.len() < 100;
+            items.extend(
+                entries
+                    .into_iter()
+                    .map(|entry| {
+                        ids_to_external(
+                            &entry
+                                .movie
+                                .ids,
+                        )
+                    }),
+            );
+            if short_page || items.len() >= RECOMMENDED_CAP {
+                break;
+            }
+            page += 1;
+        }
+        items.truncate(RECOMMENDED_CAP);
+        Some(RemoteList {
+            name: "Trakt Recommended Movies".to_string(),
+            provider_list_id: RECOMMENDED_MOVIES_LIST_ID,
+            items,
+        })
+    }
+
+    /// Show recommendations as a pseudo-list; see
+    /// [`Self::pull_recommended_movies`].
+    async fn pull_recommended_shows(
+        &self,
+        access_token: Option<&str>,
+    ) -> Option<RemoteList> {
+        let mut items = Vec::new();
+        let mut page = 1;
+        loop {
+            let entries = match self
+                .execute(access_token, RecommendedShowsEndpoint { page, limit: 100 })
+                .await
+            {
+                Ok(entries) => entries,
+                Err(error) => {
+                    warn!(
+                        %error,
+                        "Trakt show recommendations pull failed, skipping"
+                    );
+                    return None;
+                }
+            };
+            let short_page = entries.len() < 100;
+            items.extend(
+                entries
+                    .into_iter()
+                    .map(|entry| {
+                        ids_to_external(
+                            &entry
+                                .show
+                                .ids,
+                        )
+                    }),
+            );
+            if short_page || items.len() >= RECOMMENDED_CAP {
+                break;
+            }
+            page += 1;
+        }
+        items.truncate(RECOMMENDED_CAP);
+        Some(RemoteList {
+            name: "Trakt Recommended Shows".to_string(),
+            provider_list_id: RECOMMENDED_SHOWS_LIST_ID,
+            items,
+        })
     }
 }
 
@@ -1153,6 +1358,7 @@ impl MediaTrackerAddon for TraktAddon {
             .execute(token, UserListsEndpoint { username })
             .await?;
 
+        let mut seen = HashSet::new();
         let mut remote_lists = Vec::new();
         for list in lists {
             let Some(provider_list_id) = list
@@ -1161,44 +1367,40 @@ impl MediaTrackerAddon for TraktAddon {
             else {
                 continue;
             };
-            let mut items = Vec::new();
-            let mut page = 1;
-            loop {
-                let entries = self
-                    .execute(
-                        token,
-                        ListItemsEndpoint {
-                            trakt_id: provider_list_id,
-                            page,
-                            limit: 100,
-                        },
-                    )
-                    .await?;
-                let short_page = entries.len() < 100;
-                items.extend(
-                    entries
-                        .into_iter()
-                        .filter_map(|entry| {
-                            entry
-                                .movie
-                                .map(|movie| ids_to_external(&movie.ids))
-                                .or_else(|| {
-                                    entry
-                                        .show
-                                        .map(|show| ids_to_external(&show.ids))
-                                })
-                        }),
-                );
-                if short_page {
-                    break;
-                }
-                page += 1;
-            }
+            let items = self
+                .fetch_list_items(token, provider_list_id)
+                .await?;
+            seen.insert(provider_list_id);
             remote_lists.push(RemoteList {
                 name: list.name,
                 provider_list_id,
                 items,
             });
+        }
+
+        // Liked lists ride along best-effort: a broken likes feed must not
+        // take the user's own lists down with it.
+        match self
+            .pull_liked_lists(token, &seen)
+            .await
+        {
+            Ok(liked) => remote_lists.extend(liked),
+            Err(error) => {
+                warn!(%error, "Trakt liked lists pull failed, skipping");
+            }
+        }
+
+        if let Some(list) = self
+            .pull_recommended_movies(token)
+            .await
+        {
+            remote_lists.push(list);
+        }
+        if let Some(list) = self
+            .pull_recommended_shows(token)
+            .await
+        {
+            remote_lists.push(list);
         }
         Ok(remote_lists)
     }

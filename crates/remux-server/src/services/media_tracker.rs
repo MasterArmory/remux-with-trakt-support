@@ -1152,4 +1152,133 @@ mod tests {
         .unwrap();
         assert_eq!(playlist_count, 1);
     }
+
+    /// Recommendation pseudo-lists carry reserved negative provider ids;
+    /// find-or-create and mirroring must treat them like any other list
+    /// and never collide with a real (positive) Trakt list id.
+    #[tokio::test]
+    async fn remote_list_apply_mirrors_a_synthetic_id_pseudo_list() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let uid = user_id(ctx).await;
+
+        let movie = seed_remote_list_media(
+            ctx,
+            db::MediaKind::Movie,
+            "Recommended Movie",
+            9201,
+            "tt09201",
+        )
+        .await;
+        let series = seed_remote_list_media(
+            ctx,
+            db::MediaKind::Series,
+            "Recommended Series",
+            9202,
+            "tt09202",
+        )
+        .await;
+        let missing = db::ExternalIds {
+            tmdb: Some(999_998),
+            ..Default::default()
+        };
+        let pseudo_ext = db::ExternalIds {
+            trakt_list: Some(-1),
+            ..Default::default()
+        };
+
+        let counts = apply_remote_lists(
+            ctx,
+            uid,
+            &[crate::addons::media_tracker::RemoteList {
+                name: "Trakt Recommended Movies".into(),
+                provider_list_id: -1,
+                items: vec![
+                    movie
+                        .external_ids
+                        .clone(),
+                    missing,
+                    series
+                        .external_ids
+                        .clone(),
+                ],
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(counts, (2, 1));
+
+        let playlist_id = db::Media::find_by_external_ids(
+            &ctx.db,
+            &db::MediaKind::Playlist,
+            &pseudo_ext,
+        )
+        .await
+        .expect("the pseudo-list should create a playlist");
+        let playlist = db::Media::get_by_id(&ctx.db, &playlist_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(playlist.title, "Trakt Recommended Movies");
+        let items = db::MediaRelation::get_playlist_items(&ctx.db, &playlist_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.right_media_id)
+                .collect::<Vec<_>>(),
+            vec![movie.id, series.id]
+        );
+
+        // A later sync with a shrunken recommendation set mirrors the same
+        // playlist in place instead of creating a second one.
+        let counts = apply_remote_lists(
+            ctx,
+            uid,
+            &[crate::addons::media_tracker::RemoteList {
+                name: "Trakt Recommended Movies".into(),
+                provider_list_id: -1,
+                items: vec![
+                    series
+                        .external_ids
+                        .clone(),
+                ],
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(counts, (1, 0));
+        assert_eq!(
+            db::Media::find_by_external_ids(
+                &ctx.db,
+                &db::MediaKind::Playlist,
+                &pseudo_ext,
+            )
+            .await,
+            Some(playlist_id)
+        );
+        let items = db::MediaRelation::get_playlist_items(&ctx.db, &playlist_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.right_media_id)
+                .collect::<Vec<_>>(),
+            vec![series.id]
+        );
+
+        let pseudo_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media WHERE kind = 'playlist' \
+             AND json_extract(external_ids, '$.trakt_list') = ?",
+        )
+        .bind(-1)
+        .fetch_one(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(pseudo_count, 1);
+    }
 }

@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::{
     AppContext,
     addons::media_tracker::{MediaTrackerCtx, MediaTrackerEvent, MediaTrackerTarget},
+    common::get_uuid,
     db,
     signals::{DeliveryMode, Event, EventType, Subscriber},
 };
@@ -456,6 +457,121 @@ pub async fn apply_remote_watches(
     Ok(applied)
 }
 
+pub async fn apply_remote_lists(
+    ctx: &AppContext,
+    user_id: Uuid,
+    lists: &[crate::addons::media_tracker::RemoteList],
+) -> Result<(usize, usize)> {
+    if db::User::get_by_id(&ctx.db, &user_id)
+        .await?
+        .is_none()
+    {
+        return Ok((0, 0));
+    }
+
+    let mut total_placed = 0usize;
+    let mut total_unresolved = 0usize;
+
+    for list in lists {
+        let external_ids = db::ExternalIds {
+            trakt_list: Some(list.provider_list_id),
+            ..Default::default()
+        };
+        let playlist_id = match db::Media::find_by_external_ids(
+            &ctx.db,
+            &db::MediaKind::Playlist,
+            &external_ids,
+        )
+        .await
+        {
+            Some(id) => {
+                if let Some(mut playlist) = db::Media::get_by_id(&ctx.db, &id).await? {
+                    if playlist.title != list.name {
+                        playlist.title = list
+                            .name
+                            .clone();
+                        playlist
+                            .save(&ctx.db)
+                            .await?;
+                    }
+                }
+                id
+            }
+            None => {
+                let mut playlist = db::Media {
+                    id: get_uuid(),
+                    title: list
+                        .name
+                        .clone(),
+                    kind: db::MediaKind::Playlist,
+                    user_id: Some(user_id),
+                    external_ids,
+                    ..Default::default()
+                };
+                let id = playlist.id;
+                playlist
+                    .save(&ctx.db)
+                    .await?;
+                id
+            }
+        };
+
+        let mut desired_ids = Vec::new();
+        let mut unresolved = 0usize;
+        for item in &list.items {
+            let local_id = match db::Media::find_by_external_ids(
+                &ctx.db,
+                &db::MediaKind::Movie,
+                item,
+            )
+            .await
+            {
+                Some(id) => Some(id),
+                None => {
+                    db::Media::find_by_external_ids(
+                        &ctx.db,
+                        &db::MediaKind::Series,
+                        item,
+                    )
+                    .await
+                }
+            };
+            match local_id {
+                Some(id) => desired_ids.push(id),
+                None => unresolved += 1,
+            }
+        }
+
+        let current =
+            db::MediaRelation::get_playlist_items(&ctx.db, &playlist_id).await?;
+        let current_ids: Vec<Uuid> = current
+            .iter()
+            .map(|relation| relation.right_media_id)
+            .collect();
+        if current_ids != desired_ids {
+            let relation_ids: Vec<Uuid> = current
+                .iter()
+                .map(|relation| relation.relation_id)
+                .collect();
+            db::MediaRelation::delete_by_relation_ids(&ctx.db, &relation_ids).await?;
+            db::MediaRelation::add_playlist_items(&ctx.db, &playlist_id, &desired_ids)
+                .await?;
+        }
+
+        let placed = desired_ids.len();
+        info!(
+            name = %list.name,
+            placed,
+            unresolved,
+            "media tracker list imported"
+        );
+        total_placed += placed;
+        total_unresolved += unresolved;
+    }
+
+    Ok((total_placed, total_unresolved))
+}
+
 async fn stamp_imported_watch(
     db: &sqlx::SqlitePool,
     user_id: Uuid,
@@ -663,6 +779,37 @@ mod tests {
             .id
     }
 
+    async fn seed_remote_list_media(
+        ctx: &AppContext,
+        kind: db::MediaKind,
+        title: &str,
+        tmdb: i64,
+        imdb: &str,
+    ) -> db::Media {
+        let external_ids = db::ExternalIds {
+            imdb: db::NonEmptyString::try_new(imdb.to_string()).ok(),
+            tmdb: Some(tmdb),
+            ..Default::default()
+        };
+        let mut media = db::Media {
+            id: Uuid::from(&db::MediaIdRaw {
+                kind: kind.clone(),
+                external_ids: external_ids.clone(),
+                season: None,
+                episode: None,
+            }),
+            title: title.into(),
+            kind,
+            external_ids,
+            ..Default::default()
+        };
+        media
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        media
+    }
+
     /// The walk to the series follows `parent_id`, which an episode saved
     /// without a season row above it does not have.
     #[tokio::test]
@@ -863,5 +1010,146 @@ mod tests {
         assert!(state.play_count > 0);
         assert_eq!(state.played_at, Some(watched_at));
         assert_eq!(state.last_played_at, Some(watched_at));
+    }
+
+    #[tokio::test]
+    async fn remote_list_apply_creates_and_updates_one_playlist() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let uid = user_id(ctx).await;
+
+        let movie = seed_remote_list_media(
+            ctx,
+            db::MediaKind::Movie,
+            "List Movie",
+            9101,
+            "tt09101",
+        )
+        .await;
+        let series = seed_remote_list_media(
+            ctx,
+            db::MediaKind::Series,
+            "List Series",
+            9102,
+            "tt09102",
+        )
+        .await;
+        let replacement = seed_remote_list_media(
+            ctx,
+            db::MediaKind::Movie,
+            "Replacement Movie",
+            9103,
+            "tt09103",
+        )
+        .await;
+        let missing = db::ExternalIds {
+            tmdb: Some(999_999),
+            ..Default::default()
+        };
+        let playlist_ext = db::ExternalIds {
+            trakt_list: Some(4242),
+            ..Default::default()
+        };
+
+        let counts = apply_remote_lists(
+            ctx,
+            uid,
+            &[crate::addons::media_tracker::RemoteList {
+                name: "Trakt Favorites".into(),
+                provider_list_id: 4242,
+                items: vec![
+                    movie
+                        .external_ids
+                        .clone(),
+                    missing,
+                    series
+                        .external_ids
+                        .clone(),
+                ],
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(counts, (2, 1));
+
+        let playlist_id = db::Media::find_by_external_ids(
+            &ctx.db,
+            &db::MediaKind::Playlist,
+            &playlist_ext,
+        )
+        .await
+        .expect("the imported list should create a playlist");
+        let playlist = db::Media::get_by_id(&ctx.db, &playlist_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(playlist.title, "Trakt Favorites");
+        assert_eq!(playlist.user_id, Some(uid));
+        let items = db::MediaRelation::get_playlist_items(&ctx.db, &playlist_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.right_media_id)
+                .collect::<Vec<_>>(),
+            vec![movie.id, series.id]
+        );
+
+        let counts = apply_remote_lists(
+            ctx,
+            uid,
+            &[crate::addons::media_tracker::RemoteList {
+                name: "Renamed Favorites".into(),
+                provider_list_id: 4242,
+                items: vec![
+                    series
+                        .external_ids
+                        .clone(),
+                    replacement
+                        .external_ids
+                        .clone(),
+                ],
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(counts, (2, 0));
+        assert_eq!(
+            db::Media::find_by_external_ids(
+                &ctx.db,
+                &db::MediaKind::Playlist,
+                &playlist_ext,
+            )
+            .await,
+            Some(playlist_id)
+        );
+        let playlist = db::Media::get_by_id(&ctx.db, &playlist_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(playlist.title, "Renamed Favorites");
+        let items = db::MediaRelation::get_playlist_items(&ctx.db, &playlist_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.right_media_id)
+                .collect::<Vec<_>>(),
+            vec![series.id, replacement.id]
+        );
+
+        let playlist_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media WHERE kind = 'playlist' \
+             AND json_extract(external_ids, '$.trakt_list') = ?",
+        )
+        .bind(4242)
+        .fetch_one(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(playlist_count, 1);
     }
 }

@@ -305,6 +305,7 @@ pub struct MediaTrackerCapabilities {
     /// take one without the other.
     pub ratings: SyncDirection,
     pub watchlist: SyncDirection,
+    pub lists_import: bool,
 }
 
 impl Default for MediaTrackerCapabilities {
@@ -322,6 +323,7 @@ impl Default for MediaTrackerCapabilities {
             favorites: SyncDirection::None,
             ratings: SyncDirection::None,
             watchlist: SyncDirection::None,
+            lists_import: false,
         }
     }
 }
@@ -451,6 +453,14 @@ pub trait MediaTrackerAddon: AddonKind + Send + Sync {
         Err(MediaTrackerError::unsupported("watchlist sync"))
     }
 
+    async fn pull_lists(
+        &self,
+        _creds: &MediaTrackerCredentials,
+        _ctx: &MediaTrackerCtx,
+    ) -> MediaTrackerResult<Vec<RemoteList>> {
+        Err(MediaTrackerError::unsupported("list import"))
+    }
+
     async fn push_watchlist(
         &self,
         _target: &MediaTrackerTarget,
@@ -460,6 +470,14 @@ pub trait MediaTrackerAddon: AddonKind + Send + Sync {
     ) -> MediaTrackerResult<()> {
         Err(MediaTrackerError::unsupported("watchlist sync"))
     }
+}
+
+/// One named provider list read back by `pull_lists`.
+#[derive(Debug, Clone)]
+pub struct RemoteList {
+    pub name: String,
+    pub provider_list_id: i64,
+    pub items: Vec<db::ExternalIds>,
 }
 
 /// One item's user data read back from a provider, by `import_history` and
@@ -724,6 +742,7 @@ mod tests {
         assert_eq!(caps.favorites, SyncDirection::None);
         assert_eq!(caps.ratings, SyncDirection::None);
         assert_eq!(caps.watchlist, SyncDirection::None);
+        assert!(!caps.lists_import);
         assert!(!caps.supports(MediaTrackerEventKind::PlaybackStop));
     }
 

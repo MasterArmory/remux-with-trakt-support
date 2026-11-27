@@ -1179,6 +1179,7 @@ pub struct ExternalIds {
     pub deezer_album: Option<i64>,
     pub deezer_track: Option<i64>,
     pub deezer_playlist: Option<i64>,
+    pub trakt_list: Option<i64>,
     pub youtube_id: Option<String>,
     pub iptv_source_id: Option<String>,
     pub iptv_group: Option<String>,
@@ -1527,6 +1528,7 @@ impl ExternalIds {
         merge_option(&mut self.deezer_album, &source.deezer_album, replace);
         merge_option(&mut self.deezer_track, &source.deezer_track, replace);
         merge_option(&mut self.deezer_playlist, &source.deezer_playlist, replace);
+        merge_option(&mut self.trakt_list, &source.trakt_list, replace);
         merge_option(&mut self.youtube_id, &source.youtube_id, replace);
         merge_option(&mut self.iptv_source_id, &source.iptv_source_id, replace);
         merge_option(&mut self.iptv_group, &source.iptv_group, replace);
@@ -3517,6 +3519,11 @@ impl Media {
                 }
                 if let Some(ref yid) = ext.youtube_id {
                     id_fields.push(("$.youtube_id", IdValue::Text(yid.clone())));
+                }
+            }
+            MediaKind::Playlist => {
+                if let Some(id) = ext.trakt_list {
+                    id_fields.push(("$.trakt_list", IdValue::Int(id)));
                 }
             }
             // Season/Episode identity is positional (parent series + index),

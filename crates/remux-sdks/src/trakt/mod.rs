@@ -460,6 +460,29 @@ impl Endpoint for UserSettingsEndpoint {
     }
 }
 
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct TraktUserList {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub item_count: i64,
+    #[serde(default)]
+    pub ids: TraktItemIds,
+}
+
+#[derive(Debug, Clone)]
+pub struct UserListsEndpoint {
+    pub username: String,
+}
+
+impl Endpoint for UserListsEndpoint {
+    type Output = Vec<TraktUserList>;
+
+    fn path(&self) -> String {
+        format!("users/{}/lists", self.username)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrobbleAction {
     Start,
@@ -847,6 +870,50 @@ impl Endpoint for WatchlistEndpoint {
     }
 }
 
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct TraktPerson {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub ids: TraktItemIds,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ListItemEntry {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub movie: Option<TraktMovie>,
+    #[serde(default)]
+    pub show: Option<TraktShow>,
+    #[serde(default)]
+    pub episode: Option<TraktEpisode>,
+    #[serde(default)]
+    pub person: Option<TraktPerson>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ListItemsEndpoint {
+    pub trakt_id: i64,
+    pub page: u32,
+    pub limit: u32,
+}
+
+impl Endpoint for ListItemsEndpoint {
+    type Output = Vec<ListItemEntry>;
+
+    fn path(&self) -> String {
+        format!("lists/{}/items", self.trakt_id)
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        PageParams {
+            page: self.page,
+            limit: self.limit,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RatedEntry {
     pub rating: u8,
@@ -1064,6 +1131,129 @@ mod tests {
             }],
         };
         assert_eq!(next_up_after_watched(&show), Some((1, 3)));
+    }
+
+    #[test]
+    fn user_lists_endpoint_targets_the_users_lists() {
+        let endpoint = UserListsEndpoint {
+            username: "remux-user".into(),
+        };
+        assert_eq!(endpoint.path(), "users/remux-user/lists");
+        assert_eq!(endpoint.method(), Method::GET);
+    }
+
+    #[test]
+    fn trakt_user_list_deserializes_name_count_and_id() {
+        let list: TraktUserList = serde_json::from_str(
+            r#"{
+                "name": "Weekend Movies",
+                "item_count": 12,
+                "ids": { "trakt": 987, "slug": "weekend-movies" }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(list.name, "Weekend Movies");
+        assert_eq!(list.item_count, 12);
+        assert_eq!(
+            list.ids
+                .trakt,
+            Some(987)
+        );
+    }
+
+    #[test]
+    fn list_items_endpoint_targets_a_list_and_pages() {
+        let endpoint = ListItemsEndpoint {
+            trakt_id: 987,
+            page: 2,
+            limit: 100,
+        };
+        assert_eq!(endpoint.path(), "lists/987/items");
+        assert_eq!(
+            endpoint.query(),
+            vec![
+                ("page".to_string(), "2".to_string()),
+                ("limit".to_string(), "100".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn list_items_deserialize_each_supported_entry_shape() {
+        let entries: Vec<ListItemEntry> = serde_json::from_str(
+            r#"[
+                {
+                    "type": "movie",
+                    "movie": {
+                        "title": "Heat",
+                        "year": 1995,
+                        "ids": { "trakt": 1, "imdb": "tt0113277" }
+                    }
+                },
+                {
+                    "type": "show",
+                    "show": {
+                        "title": "The Wire",
+                        "year": 2002,
+                        "ids": { "trakt": 2, "imdb": "tt0306414" }
+                    }
+                },
+                {
+                    "type": "episode",
+                    "episode": {
+                        "season": 1,
+                        "number": 1,
+                        "ids": { "trakt": 3 }
+                    }
+                },
+                {
+                    "type": "person",
+                    "person": {
+                        "name": "Example Person",
+                        "ids": { "trakt": 4 }
+                    }
+                }
+            ]"#,
+        )
+        .unwrap();
+
+        assert_eq!(entries.len(), 4);
+        assert_eq!(
+            entries[0]
+                .movie
+                .as_ref()
+                .unwrap()
+                .ids
+                .trakt,
+            Some(1)
+        );
+        assert_eq!(
+            entries[1]
+                .show
+                .as_ref()
+                .unwrap()
+                .ids
+                .trakt,
+            Some(2)
+        );
+        assert_eq!(
+            entries[2]
+                .episode
+                .as_ref()
+                .unwrap()
+                .ids
+                .trakt,
+            Some(3)
+        );
+        assert_eq!(
+            entries[3]
+                .person
+                .as_ref()
+                .unwrap()
+                .ids
+                .trakt,
+            Some(4)
+        );
     }
 
     #[test]

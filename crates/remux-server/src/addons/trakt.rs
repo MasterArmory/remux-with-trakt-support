@@ -15,7 +15,7 @@ use super::{
         AuthFlow, DeviceAuthPoll, DeviceAuthStart, MediaTrackerAddon,
         MediaTrackerCapabilities, MediaTrackerCredentials, MediaTrackerCtx,
         MediaTrackerError, MediaTrackerEvent, MediaTrackerEventKind,
-        MediaTrackerResult, MediaTrackerTarget, RemoteWatch, SyncDirection,
+        MediaTrackerResult, MediaTrackerTarget, RemoteList, RemoteWatch, SyncDirection,
     },
 };
 use crate::{
@@ -24,12 +24,13 @@ use crate::{
         self, ClientError,
         trakt::{
             self, DeviceCodeEndpoint, DeviceTokenEndpoint, DeviceTokenStatus,
-            HistoryEpisodesEndpoint, LastActivitiesEndpoint, PlaybackEndpoint,
-            RatedEntry, RatedEpisode, RatedMovie, RatedShow, RatingsEndpoint,
-            RatingsItems, RefreshTokenEndpoint, RevokeEndpoint, ScrobbleAction,
-            ScrobbleBody, ScrobbleEndpoint, SyncFavoritesEndpoint, SyncHistoryEndpoint,
-            SyncItems, SyncRatingsEndpoint, SyncWatchlistEndpoint, TokenResponse,
-            TraktEpisode, TraktItemIds, TraktMovie, TraktShow, UserSettingsEndpoint,
+            HistoryEpisodesEndpoint, LastActivitiesEndpoint, ListItemsEndpoint,
+            PlaybackEndpoint, RatedEntry, RatedEpisode, RatedMovie, RatedShow,
+            RatingsEndpoint, RatingsItems, RefreshTokenEndpoint, RevokeEndpoint,
+            ScrobbleAction, ScrobbleBody, ScrobbleEndpoint, SyncFavoritesEndpoint,
+            SyncHistoryEndpoint, SyncItems, SyncRatingsEndpoint, SyncWatchlistEndpoint,
+            TokenResponse, TraktEpisode, TraktItemIds, TraktMovie, TraktShow,
+            TraktUserList, UserListsEndpoint, UserSettingsEndpoint,
             WatchedMoviesEndpoint, WatchedShowsEndpoint, WatchingEndpoint,
             WatchlistEndpoint, WatchlistEntry, playback_progress_percent,
             trakt_user_client,
@@ -529,6 +530,7 @@ impl MediaTrackerAddon for TraktAddon {
             favorites: SyncDirection::Push,
             ratings: SyncDirection::Both,
             watchlist: SyncDirection::Both,
+            lists_import: true,
         }
     }
 
@@ -1124,6 +1126,83 @@ impl MediaTrackerAddon for TraktAddon {
             .collect())
     }
 
+    async fn pull_lists(
+        &self,
+        creds: &MediaTrackerCredentials,
+        _ctx: &MediaTrackerCtx,
+    ) -> MediaTrackerResult<Vec<RemoteList>> {
+        let stored = StoredTokens::from_creds(creds)?;
+        let token = Some(
+            stored
+                .access_token
+                .as_str(),
+        );
+        let settings = self
+            .execute(token, UserSettingsEndpoint)
+            .await?;
+        let username = settings
+            .user
+            .username
+            .filter(|username| !username.is_empty())
+            .ok_or_else(|| {
+                MediaTrackerError::permanent(
+                    "Trakt user settings did not include a username",
+                )
+            })?;
+        let lists: Vec<TraktUserList> = self
+            .execute(token, UserListsEndpoint { username })
+            .await?;
+
+        let mut remote_lists = Vec::new();
+        for list in lists {
+            let Some(provider_list_id) = list
+                .ids
+                .trakt
+            else {
+                continue;
+            };
+            let mut items = Vec::new();
+            let mut page = 1;
+            loop {
+                let entries = self
+                    .execute(
+                        token,
+                        ListItemsEndpoint {
+                            trakt_id: provider_list_id,
+                            page,
+                            limit: 100,
+                        },
+                    )
+                    .await?;
+                let short_page = entries.len() < 100;
+                items.extend(
+                    entries
+                        .into_iter()
+                        .filter_map(|entry| {
+                            entry
+                                .movie
+                                .map(|movie| ids_to_external(&movie.ids))
+                                .or_else(|| {
+                                    entry
+                                        .show
+                                        .map(|show| ids_to_external(&show.ids))
+                                })
+                        }),
+                );
+                if short_page {
+                    break;
+                }
+                page += 1;
+            }
+            remote_lists.push(RemoteList {
+                name: list.name,
+                provider_list_id,
+                items,
+            });
+        }
+        Ok(remote_lists)
+    }
+
     async fn push_watchlist(
         &self,
         target: &MediaTrackerTarget,
@@ -1190,6 +1269,7 @@ mod tests {
         assert!(declared.history_import);
         assert!(declared.supports(MediaTrackerEventKind::PlaybackStop));
         assert_eq!(declared.watchlist, SyncDirection::Both);
+        assert!(declared.lists_import);
         assert_eq!(declared.watch_state_sync, SyncDirection::Both);
         assert!(
             declared

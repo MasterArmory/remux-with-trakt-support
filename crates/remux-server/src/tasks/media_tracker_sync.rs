@@ -8,7 +8,9 @@ use crate::{
     AppContext,
     addons::media_tracker::MediaTrackerCtx,
     db,
-    services::media_tracker::{apply_remote_watches, ensure_fresh_credentials},
+    services::media_tracker::{
+        apply_remote_lists, apply_remote_watches, ensure_fresh_credentials,
+    },
 };
 
 pub struct MediaTrackerSyncTask;
@@ -113,6 +115,43 @@ impl Task for MediaTrackerSyncTask {
                         applied,
                         "media tracker sync complete"
                     );
+                    if addon
+                        .capabilities()
+                        .lists_import
+                    {
+                        match addon
+                            .pull_lists(&creds, &tctx)
+                            .await
+                        {
+                            Ok(lists) => {
+                                match apply_remote_lists(&ctx, tracker.user_id, &lists)
+                                    .await
+                                {
+                                    Ok((placed, unresolved)) => {
+                                        info!(
+                                            user_id = %tracker.user_id,
+                                            lists = lists.len(),
+                                            placed,
+                                            unresolved,
+                                            "media tracker lists imported"
+                                        );
+                                    }
+                                    Err(e) => {
+                                        warn!(
+                                            error = %e,
+                                            "media tracker list import failed"
+                                        );
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                warn!(
+                                    error = %e,
+                                    "media tracker list pull failed"
+                                );
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
                     warn!(error = %e, "media tracker import failed");

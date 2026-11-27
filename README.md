@@ -23,6 +23,7 @@ This fork of [Remux](https://github.com/lostb1t/remux) adds deep Trakt integrati
 - **History import** — connect a Trakt account and your Trakt watch history, collection, and favorites import into Remux.
 
 Connect Trakt per-user from the dashboard's media tracker settings. Everything below is upstream Remux.
+
 ---
 
 Remux is a Jellyfin-compatible media server that brings Stremio add-ons, local files, and WebDAV sources together under one roof. Music streams from its own dedicated pipeline with support for remote sources. Use any Jellyfin client to browse, search, and play without any client changes. Written in Rust.

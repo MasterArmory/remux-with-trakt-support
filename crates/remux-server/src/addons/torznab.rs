@@ -419,23 +419,23 @@ impl TorznabAddon {
 }
 
 #[derive(Debug, Clone)]
-struct MediaSearch {
-    title: String,
+pub(crate) struct MediaSearch {
+    pub(crate) title: String,
     #[allow(dead_code)] // only the tokens are matched on
-    extra: Option<String>,
-    title_tokens: Vec<String>,
-    extra_tokens: Vec<String>,
+    pub(crate) extra: Option<String>,
+    pub(crate) title_tokens: Vec<String>,
+    pub(crate) extra_tokens: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
-struct TorznabItem {
-    title: String,
-    magnet_url: Option<String>,
-    enclosure_url: Option<String>,
-    category: Option<String>,
-    seeders: i64,
-    peers: i64,
-    size: Option<i64>,
+pub(crate) struct TorznabItem {
+    pub(crate) title: String,
+    pub(crate) magnet_url: Option<String>,
+    pub(crate) enclosure_url: Option<String>,
+    pub(crate) category: Option<String>,
+    pub(crate) seeders: i64,
+    pub(crate) peers: i64,
+    pub(crate) size: Option<i64>,
 }
 
 impl TorznabItem {
@@ -444,7 +444,7 @@ impl TorznabItem {
             .as_deref()
     }
 
-    fn is_music(&self) -> bool {
+    pub(crate) fn is_music(&self) -> bool {
         self.category_prefix()
             .map(|c| {
                 c.eq_ignore_ascii_case("music") || c == "3000" || c.starts_with("30")
@@ -464,7 +464,7 @@ impl TorznabItem {
             .unwrap_or(true)
     }
 
-    fn url(&self) -> Option<String> {
+    pub(crate) fn url(&self) -> Option<String> {
         self.magnet_url
             .clone()
             .or_else(|| {
@@ -491,7 +491,7 @@ impl TorznabItem {
     }
 }
 
-fn score_item(item: &TorznabItem, search: &MediaSearch) -> i64 {
+pub(crate) fn score_item(item: &TorznabItem, search: &MediaSearch) -> i64 {
     let norm = normalize_for_match(&item.title);
     let mut score = 0i64;
 
@@ -533,11 +533,11 @@ fn score_item(item: &TorznabItem, search: &MediaSearch) -> i64 {
         + item.peers
 }
 
-fn item_matches_title(item: &TorznabItem, search: &MediaSearch) -> bool {
+pub(crate) fn item_matches_title(item: &TorznabItem, search: &MediaSearch) -> bool {
     contains_all_tokens(&normalize_for_match(&item.title), &search.title_tokens)
 }
 
-fn parse_torznab_items(bytes: &[u8]) -> Result<Vec<TorznabItem>> {
+pub(crate) fn parse_torznab_items(bytes: &[u8]) -> Result<Vec<TorznabItem>> {
     let mut reader = Reader::from_reader(bytes);
     reader
         .config_mut()
@@ -720,7 +720,7 @@ enum Field {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum AudioFormatHint {
+pub(crate) enum AudioFormatHint {
     Flac,
     Mp3,
     Aac,
@@ -729,7 +729,7 @@ enum AudioFormatHint {
 }
 
 impl AudioFormatHint {
-    fn codec(self) -> &'static str {
+    pub(crate) fn codec(self) -> &'static str {
         match self {
             Self::Flac => "flac",
             Self::Mp3 => "mp3",
@@ -739,7 +739,7 @@ impl AudioFormatHint {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Flac => "FLAC",
             Self::Mp3 => "MP3",
@@ -750,7 +750,7 @@ impl AudioFormatHint {
     }
 }
 
-fn infer_audio_format(title: &str) -> Option<AudioFormatHint> {
+pub(crate) fn infer_audio_format(title: &str) -> Option<AudioFormatHint> {
     let lower = title.to_ascii_lowercase();
     if lower.contains("flac") {
         Some(AudioFormatHint::Flac)
@@ -796,7 +796,7 @@ fn infer_quality(title: &str) -> Option<&'static str> {
         .or_else(|| infer_video_quality(title))
 }
 
-fn significant_tokens(input: &str) -> Vec<String> {
+pub(crate) fn significant_tokens(input: &str) -> Vec<String> {
     normalize_for_match(input)
         .split_whitespace()
         .filter(|t| t.len() > 1)
@@ -821,7 +821,7 @@ fn significant_tokens(input: &str) -> Vec<String> {
         .collect()
 }
 
-fn normalize_for_match(input: &str) -> String {
+pub(crate) fn normalize_for_match(input: &str) -> String {
     input
         .chars()
         .map(|c| {
@@ -837,7 +837,7 @@ fn normalize_for_match(input: &str) -> String {
         .join(" ")
 }
 
-fn contains_all_tokens(haystack: &str, tokens: &[String]) -> bool {
+pub(crate) fn contains_all_tokens(haystack: &str, tokens: &[String]) -> bool {
     !tokens.is_empty()
         && tokens
             .iter()
@@ -869,7 +869,7 @@ fn magnet_to_descriptor(
     })
 }
 
-fn format_size(bytes: i64) -> String {
+pub(crate) fn format_size(bytes: i64) -> String {
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
     let b = bytes as f64;

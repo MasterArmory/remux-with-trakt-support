@@ -13,6 +13,7 @@ pub mod opendal;
 pub mod probe;
 pub mod stremio;
 pub mod tmdb;
+pub mod torbox;
 pub mod torznab;
 pub mod trakt;
 pub mod ytdlp;

@@ -556,6 +556,7 @@ pub(crate) fn parse_torznab_items(bytes: &[u8]) -> Result<Vec<TorznabItem>> {
             {
                 b"item" => item = Some(TorznabItem::default()),
                 b"title" if item.is_some() => current_field = Some(Field::Title),
+                b"guid" if item.is_some() => current_field = Some(Field::Guid),
                 b"category" if item.is_some() => current_field = Some(Field::Category),
                 b"size" if item.is_some() => current_field = Some(Field::Size),
                 b"enclosure" if item.is_some() => {
@@ -621,7 +622,19 @@ pub(crate) fn parse_torznab_items(bytes: &[u8]) -> Result<Vec<TorznabItem>> {
                         .into_owned();
                     match field {
                         Field::Title => cur.title = text,
-                        Field::Category => cur.category = Some(text),
+                        Field::Guid => {
+                            // Some feeds (e.g. Prowlarr's) carry the magnet
+                            // only in the guid; the enclosure is then an http
+                            // download URL that url() would reject.
+                            if cur
+                                .magnet_url
+                                .is_none()
+                                && text.starts_with("magnet:")
+                            {
+                                cur.magnet_url = Some(text);
+                            }
+                        }
+                        Field::Category => set_category(cur, text),
                         Field::Size => {
                             cur.size = text
                                 .parse()
@@ -639,7 +652,7 @@ pub(crate) fn parse_torznab_items(bytes: &[u8]) -> Result<Vec<TorznabItem>> {
                         items.push(cur);
                     }
                 }
-                b"title" | b"category" | b"size" => current_field = None,
+                b"title" | b"guid" | b"category" | b"size" => current_field = None,
                 _ => {}
             },
             Event::Eof => break,
@@ -690,7 +703,7 @@ fn apply_torznab_attr<'a>(
 
     match name.as_str() {
         "magneturl" => cur.magnet_url = Some(value),
-        "category" => cur.category = Some(value),
+        "category" => set_category(cur, value),
         "seeders" => {
             cur.seeders = value
                 .parse()
@@ -712,9 +725,29 @@ fn apply_torznab_attr<'a>(
     Ok(())
 }
 
+/// Aggregators like Prowlarr repeat the category: once as the standard
+/// 4-digit Torznab code and once as their own internal id (e.g. 100101).
+/// A standard code always wins; any other value only fills an empty slot,
+/// so a later internal id can never clobber the Torznab category that
+/// `is_music` / `is_movie` / `is_episode` classify by.
+fn set_category(item: &mut TorznabItem, value: String) {
+    let standard = value.len() == 4
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit());
+    if standard
+        || item
+            .category
+            .is_none()
+    {
+        item.category = Some(value);
+    }
+}
+
 #[derive(Debug)]
 enum Field {
     Title,
+    Guid,
     Category,
     Size,
 }
@@ -929,6 +962,46 @@ mod tests {
             Some("magnet:?xt=urn:btih:def&dn=Artist+-+Track")
         );
         assert!(items[0].is_music());
+    }
+
+    #[test]
+    fn parses_prowlarr_style_item() {
+        // Prowlarr repeats the category (standard Torznab code, then its own
+        // internal id) in both the elements and the attrs, and carries the
+        // magnet only in the guid — the enclosure is an http download URL.
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Hurt [Johnny Cash] mp3</title>
+      <guid>magnet:?xt=urn:btih:9A25ADFD232EC84C7B75BE46C7DD7D5D68DC747A&amp;dn=Hurt</guid>
+      <category>3000</category>
+      <category>100101</category>
+      <enclosure url="http://127.0.0.1:9696/1/download?apikey=secret" length="4194304" type="application/x-bittorrent"></enclosure>
+      <torznab:attr name="category" value="3000"></torznab:attr>
+      <torznab:attr name="category" value="100101"></torznab:attr>
+      <torznab:attr name="seeders" value="6"></torznab:attr>
+    </item>
+  </channel>
+</rss>"#;
+
+        let items = parse_torznab_items(xml).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0]
+                .category
+                .as_deref(),
+            Some("3000")
+        );
+        assert!(items[0].is_music());
+        assert_eq!(
+            items[0]
+                .url()
+                .as_deref(),
+            Some(
+                "magnet:?xt=urn:btih:9A25ADFD232EC84C7B75BE46C7DD7D5D68DC747A&dn=Hurt"
+            )
+        );
     }
 
     #[test]

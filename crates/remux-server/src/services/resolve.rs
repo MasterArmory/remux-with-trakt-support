@@ -25,22 +25,108 @@ const ID_CACHE_TTL: Duration = Duration::from_secs(86400);
 /// not inherit `ID_CACHE_TTL`. Still long enough that one scan asks once.
 const ID_MISS_CACHE_TTL: Duration = Duration::from_secs(360);
 
-/// How often a music container whose tree sync produced no children may be
-/// re-synced from a browse. The persist walk is one-shot, so without a
-/// retry an upstream error during that walk (e.g. a Deezer quota burst)
-/// leaves the stored empty result in place forever; the interval keeps a
-/// genuinely empty container from being re-fetched on every browse.
+/// How long a *completed* empty-tree sync suppresses further syncs of the
+/// same music container. The persist walk is one-shot, so without a retry
+/// an upstream error during that walk (e.g. a Deezer quota burst) leaves
+/// the stored empty result in place forever; the interval keeps a
+/// genuinely empty container from being re-fetched on every browse. Only
+/// a sync whose children fetch actually completed sets this marker — a
+/// failed fetch (quota, HTTP 403, transport) leaves the container
+/// retryable on the next browse.
 const EMPTY_TREE_RETRY_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// TTL of the in-flight marker for an empty-tree sync. The sync task
+/// deletes the marker when it finishes; the TTL is only a crash guard for
+/// a task that never gets to clean up. Long enough for a large
+/// discography walk, which keeps running in the background after the
+/// browse that started it has stopped waiting.
+const EMPTY_TREE_SYNCING_TTL: Duration = Duration::from_secs(300);
+
+/// How long a browse of an empty music container waits inline for the
+/// tree sync it triggered (or joined) to land children. First-open of a
+/// fresh artist/album must show its contents, not an empty page clients
+/// never revisit; the wait is bounded so a slow or stuck sync degrades
+/// to the old behavior — return empty, sync continues in the background.
+const BROWSE_TREE_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Poll interval while a browse waits for synced children to land.
+const BROWSE_TREE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 fn empty_tree_retry_key(id: Uuid) -> String {
     format!("empty-tree-retry:{id}")
 }
 
-/// Claims the once-per-interval re-sync slot for `id`; false when a recent
-/// attempt already claimed it. The store entry's TTL is the interval, so a
-/// claimed slot reopens on its own.
-fn claim_empty_tree_retry(store: &remux_utils::Store, id: Uuid) -> bool {
-    store.insert(empty_tree_retry_key(id), (), EMPTY_TREE_RETRY_INTERVAL)
+fn empty_tree_syncing_key(id: Uuid) -> String {
+    format!("empty-tree-syncing:{id}")
+}
+
+/// True when a tree sync for `id` completed within
+/// [`EMPTY_TREE_RETRY_INTERVAL`] — its empty result is authoritative
+/// until the interval lapses.
+fn empty_tree_recently_completed(store: &remux_utils::Store, id: Uuid) -> bool {
+    store
+        .get::<()>(empty_tree_retry_key(id))
+        .is_some()
+}
+
+/// Records that a tree sync for `id` ran to completion (its fetch
+/// completed, whatever it found). Called ONLY on that outcome: marking a
+/// failed sync would suppress retries for the full interval even though
+/// nothing was actually fetched.
+fn mark_empty_tree_completed(store: &remux_utils::Store, id: Uuid) {
+    store.insert(empty_tree_retry_key(id), (), EMPTY_TREE_RETRY_INTERVAL);
+}
+
+/// Claims the in-flight slot for a tree sync of `id`; false when a sync
+/// is already running for it.
+fn claim_empty_tree_sync(store: &remux_utils::Store, id: Uuid) -> bool {
+    store.insert(empty_tree_syncing_key(id), (), EMPTY_TREE_SYNCING_TTL)
+}
+
+/// True while a tree sync for `id` is running (claimed, not yet done).
+fn empty_tree_sync_in_flight(store: &remux_utils::Store, id: Uuid) -> bool {
+    store
+        .get::<()>(empty_tree_syncing_key(id))
+        .is_some()
+}
+
+/// Releases the in-flight slot for `id` (the running sync finished).
+fn release_empty_tree_sync(store: &remux_utils::Store, id: Uuid) {
+    store.delete(empty_tree_syncing_key(id));
+}
+
+/// What a browse of a music container with no visible records should do
+/// about the container's tree sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmptyTreePlan {
+    /// Serve the stored result as-is: not a music container, children
+    /// exist (the browse's filters hid them), or a completed sync already
+    /// established the container is empty within the retry interval.
+    Nothing,
+    /// A sync is already running for this container — wait (bounded) for
+    /// its children to land instead of starting a second one.
+    JoinSync,
+    /// No sync running and none recently completed — start one and wait
+    /// (bounded) for its children to land.
+    RunSync,
+}
+
+fn empty_tree_plan(
+    kind: &db::MediaKind,
+    stored_children: i64,
+    recently_completed: bool,
+    sync_in_flight: bool,
+) -> EmptyTreePlan {
+    if !matches!(kind, db::MediaKind::Album | db::MediaKind::Artist)
+        || stored_children > 0
+        || recently_completed
+    {
+        EmptyTreePlan::Nothing
+    } else if sync_in_flight {
+        EmptyTreePlan::JoinSync
+    } else {
+        EmptyTreePlan::RunSync
+    }
 }
 
 /// Both arms: a tvdb id TMDB holds as a movie is a real answer even though the
@@ -1237,37 +1323,89 @@ impl MediaResolveService {
         Ok(false)
     }
 
-    /// Browsing a music container whose one-shot tree sync came back empty
-    /// serves the stored empty set forever — the browse path is a pure DB
-    /// query and nothing ever retries the sync. When a browse finds such a
-    /// container, claim a rate-limited slot (see
-    /// [`EMPTY_TREE_RETRY_INTERVAL`]) and re-run its tree sync in the
-    /// background, mirroring the background discography sync `persist_music`
-    /// spawns on first click.
-    pub(crate) fn maybe_retry_empty_tree(parent: &db::Media, ctx: &AppContext) {
-        if !matches!(parent.kind, db::MediaKind::Album | db::MediaKind::Artist) {
-            return;
-        }
-        if !claim_empty_tree_retry(&ctx.store, parent.id) {
-            return;
-        }
-        let parent = parent.clone();
-        let ctx = ctx.clone();
-        tokio::spawn(async move {
-            // The browse's own filters may hide children that do exist —
-            // only re-sync a container that is truly childless.
-            let stored_children = sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM media WHERE parent_id = ?",
-            )
-            .bind(parent.id)
+    /// Stored direct-child count for a container; `on_error` is returned
+    /// when the count query itself fails.
+    async fn stored_child_count(
+        ctx: &AppContext,
+        parent_id: Uuid,
+        on_error: i64,
+    ) -> i64 {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM media WHERE parent_id = ?")
+            .bind(parent_id)
             .fetch_one(&ctx.db)
             .await
-            .unwrap_or(1);
-            if stored_children > 0 {
-                return;
+            .unwrap_or(on_error)
+    }
+
+    /// Browsing a music container whose one-shot tree sync came back empty
+    /// serves the stored empty set forever — the browse path is a pure DB
+    /// query and nothing ever retries the sync. Worse, for a container
+    /// whose sync never ran at all (fresh artist reached from a song tap),
+    /// the first open IS the moment the sync has to happen: a background
+    /// retry leaves the client staring at an empty sheet it never
+    /// refreshes.
+    ///
+    /// So when a browse finds an Album/Artist with no stored children,
+    /// run its tree sync and wait — bounded by
+    /// [`BROWSE_TREE_SYNC_TIMEOUT`] — for children to land, then report
+    /// whether the caller should re-run its query. The sync itself runs
+    /// as a detached task: if the wait times out it keeps going in the
+    /// background (the pre-existing fallback behavior), and when it
+    /// finishes it records the retry marker ONLY if its children fetch
+    /// actually completed — a sync that failed upstream (Deezer quota /
+    /// HTTP 403 / transport) leaves the container retryable on the very
+    /// next browse instead of burning the hourly slot.
+    ///
+    /// Returns true when children exist by the time the wait ends.
+    pub(crate) async fn sync_empty_tree_for_browse(
+        parent: &db::Media,
+        ctx: &AppContext,
+    ) -> bool {
+        // Cautious on error: assume children exist rather than sync on a
+        // DB hiccup (mirrors the old background retry's guard).
+        let stored_children = Self::stored_child_count(ctx, parent.id, 1).await;
+        let plan = empty_tree_plan(
+            &parent.kind,
+            stored_children,
+            empty_tree_recently_completed(&ctx.store, parent.id),
+            empty_tree_sync_in_flight(&ctx.store, parent.id),
+        );
+        match plan {
+            EmptyTreePlan::Nothing => return false,
+            EmptyTreePlan::RunSync => {
+                if claim_empty_tree_sync(&ctx.store, parent.id) {
+                    Self::spawn_empty_tree_sync(parent.clone(), ctx.clone());
+                }
+                // Lost the claim race: another browse just started the
+                // sync — fall through and join it like JoinSync.
             }
+            EmptyTreePlan::JoinSync => {}
+        }
+
+        // Bounded wait: poll for landed children until the sync finishes
+        // (in-flight marker gone) or the timeout elapses. The sync task
+        // outlives this wait when it is slow.
+        let deadline = tokio::time::Instant::now() + BROWSE_TREE_SYNC_TIMEOUT;
+        loop {
+            if Self::stored_child_count(ctx, parent.id, 0).await > 0 {
+                return true;
+            }
+            if !empty_tree_sync_in_flight(&ctx.store, parent.id)
+                || tokio::time::Instant::now() >= deadline
+            {
+                return Self::stored_child_count(ctx, parent.id, 0).await > 0;
+            }
+            tokio::time::sleep(BROWSE_TREE_POLL_INTERVAL).await;
+        }
+    }
+
+    /// Runs one empty-container tree sync as a detached task, owning the
+    /// in-flight marker and the completion bookkeeping: the hourly retry
+    /// marker is set only when the sync's children fetch completed.
+    fn spawn_empty_tree_sync(parent: db::Media, ctx: AppContext) {
+        tokio::spawn(async move {
             debug!(id = %parent.id, kind = ?parent.kind,
-                "empty music container: background tree re-sync");
+                "empty music container: tree sync");
             let config = std::sync::Arc::new(
                 crate::db::Settings::get_config_or_default(&ctx.db).await,
             );
@@ -1276,9 +1414,29 @@ impl MediaResolveService {
                     .meta_concurrency
                     .max(1)) as usize,
             ));
-            ctx.addons
-                .process_meta_item(parent, ctx.clone(), false, config, semaphore)
+            let (_actual_id, outcome) = ctx
+                .addons
+                .process_meta_item_observed(
+                    parent.clone(),
+                    ctx.clone(),
+                    false,
+                    config,
+                    semaphore,
+                )
                 .await;
+            match outcome {
+                crate::addons::ChildrenFetchOutcome::Completed => {
+                    mark_empty_tree_completed(&ctx.store, parent.id);
+                }
+                crate::addons::ChildrenFetchOutcome::Failed => {
+                    // Nothing was actually fetched — leave the container
+                    // retryable on the next browse rather than marking the
+                    // hourly slot consumed.
+                    debug!(id = %parent.id, kind = ?parent.kind,
+                        "empty music container: tree sync failed upstream; not marking retry slot");
+                }
+            }
+            release_empty_tree_sync(&ctx.store, parent.id);
         });
     }
 
@@ -2063,14 +2221,95 @@ mod tests {
     }
 
     #[test]
-    fn empty_tree_retry_claims_once_per_container() {
+    fn empty_tree_plan_gates_on_kind_children_and_markers() {
+        use db::MediaKind::*;
+        // Non-music containers never sync from a browse.
+        assert_eq!(
+            empty_tree_plan(&Series, 0, false, false),
+            EmptyTreePlan::Nothing
+        );
+        assert_eq!(
+            empty_tree_plan(&Movie, 0, false, false),
+            EmptyTreePlan::Nothing
+        );
+        // Children exist — the browse's filters hid them; no sync.
+        assert_eq!(
+            empty_tree_plan(&Album, 12, false, false),
+            EmptyTreePlan::Nothing
+        );
+        // A completed sync within the interval already established the
+        // container is empty; don't re-fetch on every browse.
+        assert_eq!(
+            empty_tree_plan(&Artist, 0, true, false),
+            EmptyTreePlan::Nothing
+        );
+        // Childless, never completed, nothing running: sync inline.
+        assert_eq!(
+            empty_tree_plan(&Album, 0, false, false),
+            EmptyTreePlan::RunSync
+        );
+        assert_eq!(
+            empty_tree_plan(&Artist, 0, false, false),
+            EmptyTreePlan::RunSync
+        );
+        // Childless with a sync already running: join it, don't duplicate.
+        assert_eq!(
+            empty_tree_plan(&Artist, 0, false, true),
+            EmptyTreePlan::JoinSync
+        );
+    }
+
+    #[test]
+    fn empty_tree_failed_sync_does_not_burn_the_retry_slot() {
         let store = remux_utils::Store::new(16);
         let album = Uuid::new_v4();
-        assert!(claim_empty_tree_retry(&store, album));
-        // A second browse inside the interval must not re-claim the slot.
-        assert!(!claim_empty_tree_retry(&store, album));
-        // A different container has its own slot.
-        assert!(claim_empty_tree_retry(&store, Uuid::new_v4()));
+        // A sync starts (in-flight claim) and fails upstream: it releases
+        // the in-flight slot WITHOUT marking completion.
+        assert!(claim_empty_tree_sync(&store, album));
+        assert!(empty_tree_sync_in_flight(&store, album));
+        release_empty_tree_sync(&store, album);
+        assert!(!empty_tree_sync_in_flight(&store, album));
+        // The hourly slot was not consumed — the next browse may retry.
+        assert!(!empty_tree_recently_completed(&store, album));
+        assert_eq!(
+            empty_tree_plan(
+                &db::MediaKind::Album,
+                0,
+                empty_tree_recently_completed(&store, album),
+                empty_tree_sync_in_flight(&store, album),
+            ),
+            EmptyTreePlan::RunSync
+        );
+        // And the in-flight slot itself can be claimed again.
+        assert!(claim_empty_tree_sync(&store, album));
+    }
+
+    #[test]
+    fn empty_tree_completed_sync_burns_the_retry_slot() {
+        let store = remux_utils::Store::new(16);
+        let artist = Uuid::new_v4();
+        assert!(claim_empty_tree_sync(&store, artist));
+        // While the sync runs, a concurrent browse joins rather than
+        // starting a second sync.
+        assert!(!claim_empty_tree_sync(&store, artist));
+        // The sync completes (fetch ran, whatever it found): mark + release.
+        mark_empty_tree_completed(&store, artist);
+        release_empty_tree_sync(&store, artist);
+        assert!(empty_tree_recently_completed(&store, artist));
+        // Browses inside the interval now serve the stored empty result.
+        assert_eq!(
+            empty_tree_plan(
+                &db::MediaKind::Artist,
+                0,
+                empty_tree_recently_completed(&store, artist),
+                empty_tree_sync_in_flight(&store, artist),
+            ),
+            EmptyTreePlan::Nothing
+        );
+        // A different container has its own slots.
+        let other = Uuid::new_v4();
+        assert!(!empty_tree_recently_completed(&store, other));
+        assert!(claim_empty_tree_sync(&store, other));
     }
 
     #[test]

@@ -948,14 +948,32 @@ pub async fn get_items(
 
         // Still empty: the parent may be a music container whose one-shot
         // tree sync came back empty (an upstream quota burst during the
-        // first persist walk). That stored empty set is served forever
-        // unless something retries the sync — offer it a rate-limited one.
+        // first persist walk) or never ran at all (fresh artist reached
+        // from a song tap). That stored empty set is served forever
+        // unless something retries the sync — run it now and wait
+        // (bounded) for children to land, then serve the populated
+        // container instead of an empty first-open page.
         if result
             .records
             .is_empty()
         {
             if let Some(parent) = &parent {
-                MediaResolveService::maybe_retry_empty_tree(parent, &state.ctx);
+                if MediaResolveService::sync_empty_tree_for_browse(parent, &state.ctx)
+                    .await
+                {
+                    result = db::Media::get_by_jellyfin_filter(
+                        &state
+                            .ctx
+                            .db,
+                        &q,
+                        want_total,
+                        Some(&session.user),
+                        Some(&server_config),
+                        None,
+                        Some(parent),
+                    )
+                    .await?;
+                }
             }
         }
     }

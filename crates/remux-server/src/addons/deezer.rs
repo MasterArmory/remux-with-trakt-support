@@ -701,13 +701,17 @@ impl DeezerAddon {
             .await
         {
             Ok(dz::DeezerResult::Ok(list)) => Self::dedup_albums(list.data),
+            // Upstream failures must surface as Err, not as an empty list:
+            // the tree layer reads Ok(vec![]) as "this artist genuinely has
+            // no albums" and stops retrying, so a quota/403/transport error
+            // here would persist as a permanently empty discography.
             Ok(dz::DeezerResult::Err { error }) => {
                 warn!(artist_id, %error, "Deezer artist albums returned error");
-                return Ok(vec![]);
+                return Err(anyhow!("Deezer artist albums error: {error}"));
             }
             Err(e) => {
                 warn!(artist_id, error = %e, "Deezer artist albums HTTP error");
-                return Ok(vec![]);
+                return Err(e.into());
             }
         };
 
@@ -766,11 +770,17 @@ impl DeezerAddon {
         };
         let album_id_num = album_id_raw as u64;
 
+        // A missing detail here means the fetch failed upstream (quota,
+        // HTTP error, transport) — `fetch_full_album_detail` logs the
+        // specifics. Surface it as Err so the tree layer does not mistake
+        // a failed fetch for an album that genuinely has no tracks.
         let Some(detail) = self
             .fetch_full_album_detail(album_id_num)
             .await
         else {
-            return Ok(vec![]);
+            return Err(anyhow!(
+                "Deezer album detail unavailable for album {album_id_num}"
+            ));
         };
 
         let album_title = if root

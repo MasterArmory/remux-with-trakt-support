@@ -1446,6 +1446,18 @@ fn apply_manifest_info(
 // AddonService
 // ---------------------------------------------------------------------------
 
+/// Whether a direct-children fetch actually completed. `Failed` means every
+/// applicable tree addon errored, timed out, or was skipped for a rate-limit
+/// cooldown — the catalog was never actually asked, so an empty result says
+/// nothing about whether the container has children. `Completed` means at
+/// least one addon answered (with or without children), or no addon can
+/// fetch this node at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChildrenFetchOutcome {
+    Completed,
+    Failed,
+}
+
 #[derive(Clone)]
 pub struct AddonService {
     inner: Arc<ArcSwap<Vec<AddonRuntime>>>,
@@ -2410,13 +2422,30 @@ impl AddonService {
 
     /// Fetch the direct children of `node` from the first applicable tree addon.
     /// Returns an empty vec if no addon supports this node or none return children.
-    #[tracing::instrument(level = "debug", target = "remux_server::metadata_refresh", skip_all, fields(node_id = %node.id, node_kind = %node.kind))]
     async fn get_direct_children(
         &self,
         node: &db::Media,
         ctx: &AppContext,
         config: &api::ServerConfiguration,
     ) -> Vec<db::Media> {
+        self.get_direct_children_observed(node, ctx, config)
+            .await
+            .0
+    }
+
+    /// [`Self::get_direct_children`], also reporting whether the fetch
+    /// actually completed (see [`ChildrenFetchOutcome`]). An empty result
+    /// alone cannot distinguish "the catalog has no children for this
+    /// node" from "every fetch failed upstream" — callers that retry
+    /// empty containers need the distinction so a failed fetch stays
+    /// retryable instead of being mistaken for a genuinely empty catalog.
+    #[tracing::instrument(level = "debug", target = "remux_server::metadata_refresh", skip_all, fields(node_id = %node.id, node_kind = %node.kind))]
+    async fn get_direct_children_observed(
+        &self,
+        node: &db::Media,
+        ctx: &AppContext,
+        config: &api::ServerConfiguration,
+    ) -> (Vec<db::Media>, ChildrenFetchOutcome) {
         let fetch_timeout = config.addon_fetch_timeout();
         let applicable: Vec<Arc<dyn TreeAddon>> = self
             .inner
@@ -2462,6 +2491,10 @@ impl AddonService {
             })
             .collect();
 
+        // An addon answering Ok — even with no children — means the fetch
+        // completed; errors, timeouts, and cooldown skips mean it never
+        // really ran. The distinction drives the outcome below.
+        let mut answered = false;
         for addon in &applicable {
             let cooldown = addon
                 .rate_limit_cooldown()
@@ -2490,13 +2523,21 @@ impl AddonService {
             match result {
                 Ok(Some(children)) if !children.is_empty() => {
                     debug!(children = children.len(), "get_direct_children fetched");
-                    return children;
+                    return (children, ChildrenFetchOutcome::Completed);
                 }
-                Ok(_) => continue,
+                Ok(_) => {
+                    answered = true;
+                    continue;
+                }
                 Err(e) => debug!(error = %e, "get_children failed"),
             }
         }
-        vec![]
+        let outcome = if answered || applicable.is_empty() {
+            ChildrenFetchOutcome::Completed
+        } else {
+            ChildrenFetchOutcome::Failed
+        };
+        (vec![], outcome)
     }
 
     /// Load a map of `(kind_str, idx) → existing_uuid` for all direct children
@@ -2534,6 +2575,26 @@ impl AddonService {
         config: Arc<api::ServerConfiguration>,
         semaphore: Arc<tokio::sync::Semaphore>,
     ) -> Uuid {
+        self.process_meta_item_observed(media, ctx, force_refresh, config, semaphore)
+            .await
+            .0
+    }
+
+    /// [`Self::process_meta_item`], also reporting whether the root's own
+    /// direct-children fetch completed (see [`ChildrenFetchOutcome`]).
+    /// Callers retrying an empty container use the outcome to tell a
+    /// genuinely empty catalog (fetch completed, nothing there) from an
+    /// upstream failure that must stay retryable. Failures before the
+    /// children fetch runs at all (root refresh, upserts) also report
+    /// `Failed` — nothing about the container's children was established.
+    pub(crate) async fn process_meta_item_observed(
+        &self,
+        media: db::Media,
+        ctx: AppContext,
+        force_refresh: bool,
+        config: Arc<api::ServerConfiguration>,
+        semaphore: Arc<tokio::sync::Semaphore>,
+    ) -> (Uuid, ChildrenFetchOutcome) {
         self.process_meta_item_inner(media, ctx, force_refresh, config, semaphore)
             .await
     }
@@ -2551,7 +2612,7 @@ impl AddonService {
         force_refresh: bool,
         config: Arc<api::ServerConfiguration>,
         semaphore: Arc<tokio::sync::Semaphore>,
-    ) -> Uuid {
+    ) -> (Uuid, ChildrenFetchOutcome) {
         use futures::StreamExt;
 
         // Bounds how many season/episode tasks are polled concurrently within
@@ -2589,7 +2650,7 @@ impl AddonService {
             // stays cached (or permanently blacklisted) across every future
             // refresh until the server restarts.
             self.notify_series_done(&media);
-            return media.id;
+            return (media.id, ChildrenFetchOutcome::Failed);
         }
 
         // If this Person's ID was rewritten (name-keyed → tmdb-keyed) by refresh_meta,
@@ -2655,13 +2716,13 @@ impl AddonService {
             if !merged {
                 error!(id = %media.id, error = %e, "failed to upsert root media");
                 self.notify_series_done(&media);
-                return media.id;
+                return (media.id, ChildrenFetchOutcome::Failed);
             }
             if let Err(e2) = db::Media::upsert(&ctx.db, &[media.clone()]).await {
                 error!(id = %media.id, error = %e2,
                     "failed to upsert root media after duplicate merge");
                 self.notify_series_done(&media);
-                return media.id;
+                return (media.id, ChildrenFetchOutcome::Failed);
             }
         }
 
@@ -2741,12 +2802,12 @@ impl AddonService {
 
         // Level 1: direct children (Seasons, Albums, etc.) — see
         // `get_direct_children`'s own span for fetch timing.
-        let raw_level1 = self
-            .get_direct_children(&media, &ctx, &config)
+        let (raw_level1, level1_outcome) = self
+            .get_direct_children_observed(&media, &ctx, &config)
             .await;
         if raw_level1.is_empty() {
             self.notify_series_done(&media);
-            return actual_root_id;
+            return (actual_root_id, level1_outcome);
         }
 
         // Always load existing level-1 UUIDs by (kind, idx) position. This lets us adopt
@@ -3045,7 +3106,7 @@ impl AddonService {
         }
 
         self.notify_series_done(&media);
-        actual_root_id
+        (actual_root_id, level1_outcome)
     }
 
     fn notify_series_done(&self, media: &db::Media) {
@@ -5382,6 +5443,114 @@ mod tests {
             !called.load(std::sync::atomic::Ordering::SeqCst),
             "stream-only addon's get_children should never be called"
         );
+    }
+
+    #[derive(Clone, Copy)]
+    enum StubTreeMode {
+        Children,
+        Empty,
+        Fail,
+    }
+
+    struct StubTree {
+        mode: StubTreeMode,
+    }
+
+    #[async_trait]
+    impl TreeAddon for StubTree {
+        fn supports(&self, root: &db::Media) -> bool {
+            matches!(root.kind, db::MediaKind::Series)
+        }
+
+        async fn get_children(
+            &self,
+            root: &db::Media,
+            _ctx: &AppContext,
+        ) -> anyhow::Result<Option<Vec<db::Media>>> {
+            match self.mode {
+                StubTreeMode::Children => Ok(Some(vec![db::Media {
+                    title: "child".into(),
+                    kind: db::MediaKind::Season,
+                    parent_id: Some(root.id),
+                    ..Default::default()
+                }])),
+                StubTreeMode::Empty => Ok(None),
+                StubTreeMode::Fail => Err(anyhow::anyhow!("upstream exploded")),
+            }
+        }
+    }
+
+    fn meta_runtime_with_tree(mode: StubTreeMode) -> AddonRuntime {
+        let now = chrono::Utc::now().naive_utc();
+        AddonRuntime {
+            row: addon::Addon {
+                id: uuid::Uuid::new_v4(),
+                name: "meta-tree".into(),
+                preset: AddonPresetRef {
+                    kind: "scripted".into(),
+                    config: serde_json::Value::Null.into(),
+                },
+                resources: vec![ResourceType::Meta],
+                types: None,
+                enabled: true,
+                priority: 0,
+                created_at: now,
+                updated_at: now,
+                system: false,
+                is_default: false,
+                http_redirect_stream: false,
+                subtitle_extraction: false,
+                probe_on_scan: false,
+                service_filter: vec![],
+            },
+            caps: AddonCapabilities {
+                tree: Some(std::sync::Arc::new(StubTree { mode })),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn get_direct_children_observed_distinguishes_failure_from_empty() {
+        let (_, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = guard
+            .0
+            .clone();
+        let series = db::Media {
+            kind: db::MediaKind::Series,
+            ..Default::default()
+        };
+        let config = api::ServerConfiguration::default();
+        let service_for = |mode: StubTreeMode| AddonService {
+            inner: std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(vec![
+                meta_runtime_with_tree(mode),
+            ])),
+        };
+
+        // The only applicable addon errored: the fetch never completed, so
+        // the empty result must NOT read as a genuinely empty container.
+        let (children, outcome) = service_for(StubTreeMode::Fail)
+            .get_direct_children_observed(&series, &ctx, &config)
+            .await;
+        assert!(children.is_empty());
+        assert_eq!(outcome, ChildrenFetchOutcome::Failed);
+
+        // The addon answered with no children: fetch completed, container
+        // genuinely empty.
+        let (children, outcome) = service_for(StubTreeMode::Empty)
+            .get_direct_children_observed(&series, &ctx, &config)
+            .await;
+        assert!(children.is_empty());
+        assert_eq!(outcome, ChildrenFetchOutcome::Completed);
+
+        // Children fetched: completed, with the children.
+        let (children, outcome) = service_for(StubTreeMode::Children)
+            .get_direct_children_observed(&series, &ctx, &config)
+            .await;
+        assert_eq!(children.len(), 1);
+        assert_eq!(outcome, ChildrenFetchOutcome::Completed);
     }
 
     #[test]

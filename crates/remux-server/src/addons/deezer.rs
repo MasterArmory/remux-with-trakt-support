@@ -22,6 +22,52 @@ use crate::{
 const CACHE_TTL: Duration = Duration::from_secs(60);
 const PLAYLIST_CACHE_TTL: Duration = Duration::from_secs(3600);
 
+/// Deezer's quota error code (`Deezer error 4: Quota limit exceeded`).
+const QUOTA_ERROR_CODE: u32 = 4;
+/// Retries after the first quota-limited album detail attempt.
+const ALBUM_DETAIL_MAX_RETRIES: u32 = 3;
+/// Cap on concurrent `album/{id}` detail calls. Opening an artist fans out
+/// to one detail fetch per album (meta refresh and the tree walk both run up
+/// to `meta_concurrency` wide); uncapped, that burst trips Deezer's
+/// public-API quota and the unlucky albums sync back empty.
+const ALBUM_DETAIL_CONCURRENCY: usize = 2;
+
+fn is_quota_error(error: &dz::DeezerError) -> bool {
+    error.code == QUOTA_ERROR_CODE
+}
+
+/// Delay before retry `attempt` (1-based) of a quota-limited album detail
+/// fetch: exponential base (0.4s, 0.8s, 1.6s) plus jitter so a burst of
+/// albums that tripped the quota together doesn't retry in lockstep. The
+/// whole schedule fits inside the addon fetch timeout that bounds
+/// `get_children` — a longer backoff would be cut off mid-retry and the
+/// album would sync back empty anyway.
+fn quota_retry_delay(attempt: u32, jitter_ms: u64) -> Duration {
+    let base_ms = 400u64
+        << attempt
+            .saturating_sub(1)
+            .min(2);
+    Duration::from_millis(base_ms + jitter_ms.min(200))
+}
+
+fn jitter_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.subsec_nanos() % 200) as u64)
+        .unwrap_or(0)
+}
+
+/// Deezer reports errors (quota included) as a 200 with an error body, and
+/// the shared HTTP cache would otherwise store that body for the full TTL —
+/// a retry inside the window could only ever re-read the failure. Cache
+/// successful responses only.
+fn cache_successes<T>(result: &dz::DeezerResult<T>) -> Option<Duration> {
+    match result {
+        dz::DeezerResult::Ok(_) => Some(CACHE_TTL),
+        dz::DeezerResult::Err { .. } => None,
+    }
+}
+
 fn parse_release_date(s: &str) -> Option<NaiveDateTime> {
     chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
         .ok()
@@ -107,6 +153,9 @@ impl AddonPreset for DeezerPreset {
         let addon = Arc::new(DeezerAddon {
             playlists,
             client: dz::client(),
+            album_detail_permits: Arc::new(tokio::sync::Semaphore::new(
+                ALBUM_DETAIL_CONCURRENCY,
+            )),
         });
         Ok(AddonCapabilities {
             kind: Some(addon.clone()),
@@ -130,11 +179,32 @@ inventory::submit! {
 pub struct DeezerAddon {
     playlists: Vec<String>,
     client: sdks::RestClient<sdks::NoAuth>,
+    album_detail_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl DeezerAddon {
     fn playlists(&self) -> &[String] {
         &self.playlists
+    }
+
+    /// Executes the album detail endpoint under the shared concurrency cap
+    /// (see [`ALBUM_DETAIL_CONCURRENCY`]), caching successful responses only.
+    async fn execute_album_detail(
+        &self,
+        album_id: u64,
+    ) -> Result<dz::DeezerResult<dz::Album>, sdks::ClientError> {
+        let _permit = self
+            .album_detail_permits
+            .acquire()
+            .await
+            .expect("album detail semaphore is never closed");
+        self.client
+            .execute(
+                dz::AlbumEndpoint { id: album_id }
+                    .with_cache(CACHE_TTL)
+                    .should_cache(cache_successes),
+            )
+            .await
     }
 
     // --- Meta ---
@@ -169,8 +239,7 @@ impl DeezerAddon {
             .map(|id| id as u64)
         {
             match self
-                .client
-                .execute(dz::AlbumEndpoint { id: album_id }.with_cache(CACHE_TTL))
+                .execute_album_detail(album_id)
                 .await
             {
                 Ok(dz::DeezerResult::Ok(album)) => {
@@ -329,8 +398,7 @@ impl DeezerAddon {
             return Ok(None);
         };
         let a = match self
-            .client
-            .execute(dz::AlbumEndpoint { id }.with_cache(CACHE_TTL))
+            .execute_album_detail(id)
             .await
         {
             Ok(dz::DeezerResult::Ok(a)) => a,
@@ -420,7 +488,11 @@ impl DeezerAddon {
         };
         let a = match self
             .client
-            .execute(dz::ArtistEndpoint { id }.with_cache(CACHE_TTL))
+            .execute(
+                dz::ArtistEndpoint { id }
+                    .with_cache(CACHE_TTL)
+                    .should_cache(cache_successes),
+            )
             .await
         {
             Ok(dz::DeezerResult::Ok(a)) => a,
@@ -470,19 +542,38 @@ impl DeezerAddon {
     // --- Hierarchy ---
 
     async fn fetch_full_album_detail(&self, album_id: u64) -> Option<dz::Album> {
-        match self
-            .client
-            .execute(dz::AlbumEndpoint { id: album_id }.with_cache(CACHE_TTL))
-            .await
-        {
-            Ok(dz::DeezerResult::Ok(album)) => Some(album),
-            Ok(dz::DeezerResult::Err { error }) => {
-                warn!(album_id, %error, "Deezer album detail returned error, skipping");
-                None
-            }
-            Err(e) => {
-                warn!(album_id, error = %e, "Deezer album detail HTTP error, skipping");
-                None
+        // A quota error mid-burst is transient: the quota window is seconds
+        // wide, so a few backed-off retries usually land the album instead
+        // of syncing it back empty. The concurrency permit is released
+        // between attempts (inside `execute_album_detail`), so a backing-off
+        // album never starves the others.
+        let mut attempt = 0;
+        loop {
+            match self
+                .execute_album_detail(album_id)
+                .await
+            {
+                Ok(dz::DeezerResult::Ok(album)) => return Some(album),
+                Ok(dz::DeezerResult::Err { error }) => {
+                    if is_quota_error(&error) && attempt < ALBUM_DETAIL_MAX_RETRIES {
+                        attempt += 1;
+                        let delay = quota_retry_delay(attempt, jitter_ms());
+                        warn!(
+                            album_id,
+                            attempt,
+                            delay_ms = delay.as_millis(),
+                            "Deezer album detail quota-limited, retrying after backoff"
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    warn!(album_id, %error, "Deezer album detail returned error, skipping");
+                    return None;
+                }
+                Err(e) => {
+                    warn!(album_id, error = %e, "Deezer album detail HTTP error, skipping");
+                    return None;
+                }
             }
         }
     }
@@ -604,7 +695,8 @@ impl DeezerAddon {
                     id: artist_id_num,
                     limit: 1000,
                 }
-                .with_cache(CACHE_TTL),
+                .with_cache(CACHE_TTL)
+                .should_cache(cache_successes),
             )
             .await
         {
@@ -1575,6 +1667,54 @@ mod tests {
             patch.get_image(db::ImageKind::Primary),
             Some("https://e.deezer.com/artist/7741572/xl.jpg")
         );
+    }
+
+    #[test]
+    fn quota_error_is_code_four_only() {
+        let quota = dz::DeezerError {
+            code: 4,
+            message: "Quota limit exceeded".into(),
+            error_type: None,
+        };
+        assert!(is_quota_error(&quota));
+        let other = dz::DeezerError {
+            code: 600,
+            message: "Unknown error".into(),
+            error_type: None,
+        };
+        assert!(!is_quota_error(&other));
+    }
+
+    #[test]
+    fn quota_retry_delay_doubles_and_clamps_jitter() {
+        assert_eq!(quota_retry_delay(1, 0), Duration::from_millis(400));
+        assert_eq!(quota_retry_delay(2, 0), Duration::from_millis(800));
+        assert_eq!(quota_retry_delay(3, 0), Duration::from_millis(1_600));
+        // Later attempts stay at the 1.6s base instead of growing unbounded.
+        assert_eq!(quota_retry_delay(4, 0), Duration::from_millis(1_600));
+        // Jitter is added but clamped to 200ms.
+        assert_eq!(quota_retry_delay(1, 100), Duration::from_millis(500));
+        assert_eq!(quota_retry_delay(1, 999), Duration::from_millis(600));
+        // The full retry schedule must fit the default 5s addon fetch
+        // timeout that bounds `get_children`.
+        let total: Duration = (1..=ALBUM_DETAIL_MAX_RETRIES)
+            .map(|a| quota_retry_delay(a, 200))
+            .sum();
+        assert!(total < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn cache_successes_caches_only_ok_results() {
+        let ok: dz::DeezerResult<u32> = dz::DeezerResult::Ok(1);
+        assert_eq!(cache_successes(&ok), Some(CACHE_TTL));
+        let err: dz::DeezerResult<u32> = dz::DeezerResult::Err {
+            error: dz::DeezerError {
+                code: 4,
+                message: "Quota limit exceeded".into(),
+                error_type: None,
+            },
+        };
+        assert_eq!(cache_successes(&err), None);
     }
 
     #[test]

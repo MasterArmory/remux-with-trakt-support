@@ -25,6 +25,24 @@ const ID_CACHE_TTL: Duration = Duration::from_secs(86400);
 /// not inherit `ID_CACHE_TTL`. Still long enough that one scan asks once.
 const ID_MISS_CACHE_TTL: Duration = Duration::from_secs(360);
 
+/// How often a music container whose tree sync produced no children may be
+/// re-synced from a browse. The persist walk is one-shot, so without a
+/// retry an upstream error during that walk (e.g. a Deezer quota burst)
+/// leaves the stored empty result in place forever; the interval keeps a
+/// genuinely empty container from being re-fetched on every browse.
+const EMPTY_TREE_RETRY_INTERVAL: Duration = Duration::from_secs(3600);
+
+fn empty_tree_retry_key(id: Uuid) -> String {
+    format!("empty-tree-retry:{id}")
+}
+
+/// Claims the once-per-interval re-sync slot for `id`; false when a recent
+/// attempt already claimed it. The store entry's TTL is the interval, so a
+/// claimed slot reopens on its own.
+fn claim_empty_tree_retry(store: &remux_utils::Store, id: Uuid) -> bool {
+    store.insert(empty_tree_retry_key(id), (), EMPTY_TREE_RETRY_INTERVAL)
+}
+
 /// Both arms: a tvdb id TMDB holds as a movie is a real answer even though the
 /// series caller gets `None` from it. Only an empty response is a miss.
 fn find_matched_nothing(found: &sdks::tmdb::FindByIdResponse) -> bool {
@@ -1219,6 +1237,51 @@ impl MediaResolveService {
         Ok(false)
     }
 
+    /// Browsing a music container whose one-shot tree sync came back empty
+    /// serves the stored empty set forever — the browse path is a pure DB
+    /// query and nothing ever retries the sync. When a browse finds such a
+    /// container, claim a rate-limited slot (see
+    /// [`EMPTY_TREE_RETRY_INTERVAL`]) and re-run its tree sync in the
+    /// background, mirroring the background discography sync `persist_music`
+    /// spawns on first click.
+    pub(crate) fn maybe_retry_empty_tree(parent: &db::Media, ctx: &AppContext) {
+        if !matches!(parent.kind, db::MediaKind::Album | db::MediaKind::Artist) {
+            return;
+        }
+        if !claim_empty_tree_retry(&ctx.store, parent.id) {
+            return;
+        }
+        let parent = parent.clone();
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            // The browse's own filters may hide children that do exist —
+            // only re-sync a container that is truly childless.
+            let stored_children = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM media WHERE parent_id = ?",
+            )
+            .bind(parent.id)
+            .fetch_one(&ctx.db)
+            .await
+            .unwrap_or(1);
+            if stored_children > 0 {
+                return;
+            }
+            debug!(id = %parent.id, kind = ?parent.kind,
+                "empty music container: background tree re-sync");
+            let config = std::sync::Arc::new(
+                crate::db::Settings::get_config_or_default(&ctx.db).await,
+            );
+            let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(
+                (config
+                    .meta_concurrency
+                    .max(1)) as usize,
+            ));
+            ctx.addons
+                .process_meta_item(parent, ctx.clone(), false, config, semaphore)
+                .await;
+        });
+    }
+
     /// Resolves a synthetic item ID to a real `db::Media` row, persisting it via addons if needed.
     ///
     /// Uses a per-ID mutex to prevent duplicate persists from concurrent requests.
@@ -1997,6 +2060,17 @@ mod tests {
     fn artist_from_grandparent_stub_wins() {
         let media = track(Some("Adele"), Some("Wrong"), None, "Hello");
         assert_eq!(media.artist_name(), Some("Adele"));
+    }
+
+    #[test]
+    fn empty_tree_retry_claims_once_per_container() {
+        let store = remux_utils::Store::new(16);
+        let album = Uuid::new_v4();
+        assert!(claim_empty_tree_retry(&store, album));
+        // A second browse inside the interval must not re-claim the slot.
+        assert!(!claim_empty_tree_retry(&store, album));
+        // A different container has its own slot.
+        assert!(claim_empty_tree_retry(&store, Uuid::new_v4()));
     }
 
     #[test]

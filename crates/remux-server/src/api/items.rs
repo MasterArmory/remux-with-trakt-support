@@ -945,6 +945,19 @@ pub async fn get_items(
             )
             .await?;
         }
+
+        // Still empty: the parent may be a music container whose one-shot
+        // tree sync came back empty (an upstream quota burst during the
+        // first persist walk). That stored empty set is served forever
+        // unless something retries the sync — offer it a rate-limited one.
+        if result
+            .records
+            .is_empty()
+        {
+            if let Some(parent) = &parent {
+                MediaResolveService::maybe_retry_empty_tree(parent, &state.ctx);
+            }
+        }
     }
 
     // handle details request

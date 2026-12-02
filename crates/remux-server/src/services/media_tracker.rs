@@ -553,7 +553,13 @@ pub async fn apply_remote_lists(
                 .iter()
                 .map(|relation| relation.relation_id)
                 .collect();
-            db::MediaRelation::delete_by_relation_ids(&ctx.db, &relation_ids).await?;
+            db::MediaRelation::delete_by_relation_ids(
+                &ctx.db,
+                &playlist_id,
+                db::RelationRole::Playlist,
+                &relation_ids,
+            )
+            .await?;
             db::MediaRelation::add_playlist_items(&ctx.db, &playlist_id, &desired_ids)
                 .await?;
         }

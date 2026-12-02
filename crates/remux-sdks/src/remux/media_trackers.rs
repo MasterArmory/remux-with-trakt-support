@@ -11,6 +11,8 @@ pub struct MediaTrackerDto {
     pub addon_id: Uuid,
     pub status: String,
     #[serde(default)]
+    pub event_filters: Vec<String>,
+    #[serde(default)]
     pub last_success_at: Option<String>,
     #[serde(default)]
     pub last_error: Option<String>,
@@ -94,6 +96,26 @@ impl Endpoint for PollMediaTrackerDeviceAuth {
     }
     fn body(&self) -> Body {
         Body::Json(serde_json::json!({ "pollToken": self.poll_token }))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateMediaTracker {
+    pub user_id: Uuid,
+    pub addon_id: Uuid,
+    pub event_filters: Vec<String>,
+}
+
+impl Endpoint for UpdateMediaTracker {
+    type Output = MediaTrackerDto;
+    fn path(&self) -> String {
+        format!("/users/{}/mediatrackers/{}", self.user_id, self.addon_id)
+    }
+    fn method(&self) -> Method {
+        Method::PUT
+    }
+    fn body(&self) -> Body {
+        Body::Json(serde_json::json!({ "eventFilters": self.event_filters }))
     }
 }
 

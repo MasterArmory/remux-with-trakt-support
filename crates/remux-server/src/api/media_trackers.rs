@@ -4,13 +4,13 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
-use remux_macros::{delete, get, post};
+use remux_macros::{delete, get, post, put};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
     AppState, IntoApiError, OptionExt,
-    addons::media_tracker::{DeviceAuthPoll, MediaTrackerCtx},
+    addons::media_tracker::{DeviceAuthPoll, MediaTrackerCtx, MediaTrackerEventKind},
     db::{self, MediaTrackerStatus, UserMediaTracker, auth},
 };
 use axum_anyhow::ApiResult as Result;
@@ -46,6 +46,7 @@ pub struct MediaTrackerDto {
     pub id: Uuid,
     pub addon_id: Uuid,
     pub status: MediaTrackerStatus,
+    pub event_filters: Vec<MediaTrackerEventKind>,
     pub last_success_at: Option<chrono::NaiveDateTime>,
     pub last_error: Option<String>,
 }
@@ -56,6 +57,7 @@ impl From<UserMediaTracker> for MediaTrackerDto {
             id: row.id,
             addon_id: row.addon_id,
             status: row.status,
+            event_filters: row.event_filters,
             last_success_at: row.last_success_at,
             last_error: row.last_error,
         }
@@ -234,6 +236,81 @@ pub async fn sync_media_tracker(
     Ok(Json(MediaTrackerSyncDto { applied }))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateMediaTrackerRequest {
+    pub event_filters: Vec<MediaTrackerEventKind>,
+}
+
+/// Keep only the kinds the provider supports, in the order requested,
+/// without duplicates. Anything else is a client error, not a silent drop:
+/// a filter the provider cannot act on would read as "synced" while the
+/// events went nowhere.
+fn validate_event_filters(
+    supported: &[MediaTrackerEventKind],
+    requested: Vec<MediaTrackerEventKind>,
+) -> Result<Vec<MediaTrackerEventKind>> {
+    let mut filters: Vec<MediaTrackerEventKind> = Vec::new();
+    for kind in requested {
+        if !supported.contains(&kind) {
+            return Err(anyhow::anyhow!("unsupported event kind: {kind}")
+                .context_bad_request("unsupported event kind"));
+        }
+        if !filters.contains(&kind) {
+            filters.push(kind);
+        }
+    }
+    Ok(filters)
+}
+
+#[put("/users/{user_id}/mediatrackers/{addon_id}")]
+pub async fn update_media_tracker(
+    State(state): State<AppState>,
+    session: auth::AuthSession,
+    Path((user_id, addon_id)): Path<(Uuid, Uuid)>,
+    Json(payload): Json<UpdateMediaTrackerRequest>,
+) -> Result<Json<MediaTrackerDto>> {
+    require_self_or_admin(user_id, &session)?;
+    let addon = state
+        .ctx
+        .addons
+        .media_tracker_for(addon_id)
+        .context_not_found("Media tracker addon is not enabled")?;
+    let row = UserMediaTracker::get_for_user_and_addon(
+        &state
+            .ctx
+            .db,
+        user_id,
+        addon_id,
+    )
+    .await?
+    .context_not_found("Media tracker is not connected for this user")?;
+    let filters = validate_event_filters(
+        &addon
+            .capabilities()
+            .supported_events,
+        payload.event_filters,
+    )?;
+    UserMediaTracker::set_event_filters(
+        &state
+            .ctx
+            .db,
+        row.id,
+        &filters,
+    )
+    .await?;
+    let updated = UserMediaTracker::get_for_user_and_addon(
+        &state
+            .ctx
+            .db,
+        user_id,
+        addon_id,
+    )
+    .await?
+    .context_not_found("Media tracker is not connected for this user")?;
+    Ok(Json(MediaTrackerDto::from(updated)))
+}
+
 #[delete("/users/{user_id}/mediatrackers/{addon_id}")]
 pub async fn disconnect_media_tracker(
     State(state): State<AppState>,
@@ -268,4 +345,62 @@ pub async fn disconnect_media_tracker(
         .await?;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn supported() -> Vec<MediaTrackerEventKind> {
+        vec![
+            MediaTrackerEventKind::PlaybackStart,
+            MediaTrackerEventKind::PlaybackStop,
+            MediaTrackerEventKind::MarkPlayed,
+        ]
+    }
+
+    #[test]
+    fn validate_keeps_supported_kinds_in_request_order() {
+        let filters = validate_event_filters(
+            &supported(),
+            vec![
+                MediaTrackerEventKind::MarkPlayed,
+                MediaTrackerEventKind::PlaybackStart,
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            filters,
+            vec![
+                MediaTrackerEventKind::MarkPlayed,
+                MediaTrackerEventKind::PlaybackStart,
+            ]
+        );
+    }
+
+    #[test]
+    fn validate_dedupes_repeated_kinds() {
+        let filters = validate_event_filters(
+            &supported(),
+            vec![
+                MediaTrackerEventKind::PlaybackStop,
+                MediaTrackerEventKind::PlaybackStop,
+            ],
+        )
+        .unwrap();
+        assert_eq!(filters, vec![MediaTrackerEventKind::PlaybackStop]);
+    }
+
+    #[test]
+    fn validate_rejects_unsupported_kinds() {
+        let result =
+            validate_event_filters(&supported(), vec![MediaTrackerEventKind::Rating]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn validate_allows_empty_filter() {
+        let filters = validate_event_filters(&supported(), Vec::new()).unwrap();
+        assert!(filters.is_empty());
+    }
 }

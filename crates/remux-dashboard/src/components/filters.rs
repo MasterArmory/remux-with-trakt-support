@@ -240,6 +240,8 @@ fn field_label(key: &str) -> &'static str {
         "watchlist" => "Watchlist",
         "played" => "Played",
         "upcoming" => "Upcoming",
+        "released_within" => "Released Within (days)",
+        "added_within" => "Added Within (days)",
         "media_kind" => "Media Kind",
         _ => "",
     }
@@ -251,7 +253,7 @@ fn ops_for_field(field_key: &str) -> Vec<(&'static str, &'static str)> {
             vec![("eq", "is"), ("not_eq", "is not"), ("gt", ">"), ("lt", "<")]
         }
         "parental_rating" | "has_trailer" | "favorite" | "watchlist" | "played"
-        | "upcoming" => {
+        | "upcoming" | "released_within" | "added_within" => {
             vec![]
         }
         _ => vec![("is", "is"), ("is_not", "is not")],
@@ -263,6 +265,7 @@ fn value_placeholder(field_key: &str) -> &'static str {
         "year" => "2020",
         "rating_audience" | "rating_critic" => "7.5",
         "parental_rating" => "13",
+        "released_within" | "added_within" => "730",
         "certification" => "PG-13",
         "country" => "United States of America",
         "original_language" => "en",
@@ -376,6 +379,12 @@ fn rule_to_raw(rule: &FilterRule) -> (String, String, String) {
         }
         FilterRule::Upcoming { value } => {
             ("upcoming".into(), String::new(), value.to_string())
+        }
+        FilterRule::ReleasedWithin { days } => {
+            ("released_within".into(), String::new(), days.to_string())
+        }
+        FilterRule::AddedWithin { days } => {
+            ("added_within".into(), String::new(), days.to_string())
         }
     }
 }
@@ -498,6 +507,16 @@ fn raw_to_rule(field: &str, op: &str, value_str: &str) -> FilterRule {
         },
         "upcoming" => FilterRule::Upcoming {
             value: value_str == "true",
+        },
+        "released_within" => FilterRule::ReleasedWithin {
+            days: value_str
+                .parse()
+                .unwrap_or(0),
+        },
+        "added_within" => FilterRule::AddedWithin {
+            days: value_str
+                .parse()
+                .unwrap_or(0),
         },
         _ => FilterRule::Genre {
             op: set_op,
@@ -992,6 +1011,8 @@ pub fn FilterRuleRow(
                 if show_field("watchlist")       { option { value: "watchlist",        selected: field_val == "watchlist",        { field_label("watchlist") } } }
                 if show_field("played")         { option { value: "played",          selected: field_val == "played",          { field_label("played") } } }
                 if show_field("upcoming")        { option { value: "upcoming",         selected: field_val == "upcoming",         { field_label("upcoming") } } }
+                if show_field("released_within") { option { value: "released_within",  selected: field_val == "released_within",  { field_label("released_within") } } }
+                if show_field("added_within")    { option { value: "added_within",     selected: field_val == "added_within",     { field_label("added_within") } } }
                 if show_field("media_kind")      { option { value: "media_kind",       selected: field_val == "media_kind",       { field_label("media_kind") } } }
             }
             if !hide_operator {

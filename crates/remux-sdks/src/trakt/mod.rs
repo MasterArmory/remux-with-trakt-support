@@ -427,6 +427,81 @@ impl Endpoint for WatchedShowsEndpoint {
     }
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FavoriteMovieEntry {
+    #[serde(default)]
+    pub favorited_at: Option<DateTime<Utc>>,
+    pub movie: TraktMovie,
+}
+
+/// `GET /users/{username}/favorites/movies`: every movie the user has
+/// favourited. Favourites hang off the username, so the caller resolves it
+/// from [`UserSettingsEndpoint`] first.
+#[derive(Clone)]
+pub struct UserFavoriteMoviesEndpoint {
+    pub access_token: String,
+    pub username: String,
+    /// 1-based.
+    pub page: u32,
+    pub limit: u32,
+}
+
+impl Endpoint for UserFavoriteMoviesEndpoint {
+    type Output = Vec<FavoriteMovieEntry>;
+
+    fn path(&self) -> String {
+        format!("users/{}/favorites/movies", self.username)
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        PageParams {
+            page: self.page,
+            limit: self.limit,
+        }
+    }
+
+    fn headers(&self) -> HeaderMap {
+        bearer(&self.access_token)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FavoriteShowEntry {
+    #[serde(default)]
+    pub favorited_at: Option<DateTime<Utc>>,
+    pub show: TraktShow,
+}
+
+/// `GET /users/{username}/favorites/shows`: every show the user has
+/// favourited.
+#[derive(Clone)]
+pub struct UserFavoriteShowsEndpoint {
+    pub access_token: String,
+    pub username: String,
+    /// 1-based.
+    pub page: u32,
+    pub limit: u32,
+}
+
+impl Endpoint for UserFavoriteShowsEndpoint {
+    type Output = Vec<FavoriteShowEntry>;
+
+    fn path(&self) -> String {
+        format!("users/{}/favorites/shows", self.username)
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        PageParams {
+            page: self.page,
+            limit: self.limit,
+        }
+    }
+
+    fn headers(&self) -> HeaderMap {
+        bearer(&self.access_token)
+    }
+}
+
 /// One play from the user's history.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct HistoryEpisode {
@@ -1149,6 +1224,110 @@ mod tests {
                 .ids
                 .tmdb,
             Some(949)
+        );
+    }
+
+    #[test]
+    fn user_favorite_movies_endpoint_targets_the_users_favorites_and_pages() {
+        let endpoint = UserFavoriteMoviesEndpoint {
+            access_token: "at".into(),
+            username: "remux-user".into(),
+            page: 2,
+            limit: 100,
+        };
+        assert_eq!(endpoint.path(), "users/remux-user/favorites/movies");
+        assert_eq!(endpoint.method(), Method::GET);
+        assert_eq!(
+            endpoint.query(),
+            vec![
+                ("page".to_string(), "2".to_string()),
+                ("limit".to_string(), "100".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn user_favorite_shows_endpoint_targets_the_users_favorites() {
+        let endpoint = UserFavoriteShowsEndpoint {
+            access_token: "at".into(),
+            username: "remux-user".into(),
+            page: 1,
+            limit: 100,
+        };
+        assert_eq!(endpoint.path(), "users/remux-user/favorites/shows");
+        assert_eq!(endpoint.method(), Method::GET);
+    }
+
+    #[tokio::test]
+    async fn favorite_movies_and_shows_parse_their_ids() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET)
+                .path("/users/remux-user/favorites/movies");
+            then.status(200)
+                .json_body(json!([{
+                    "favorited_at": "2024-05-01T12:00:00.000Z",
+                    "movie": {
+                        "title": "Dune",
+                        "year": 2021,
+                        "ids": { "trakt": 123, "imdb": "tt1160419", "tmdb": 438631 }
+                    }
+                }]));
+        });
+        server.mock(|when, then| {
+            when.method(GET)
+                .path("/users/remux-user/favorites/shows");
+            then.status(200)
+                .json_body(json!([{
+                    "favorited_at": "2024-05-02T12:00:00.000Z",
+                    "show": {
+                        "title": "The Wire",
+                        "year": 2002,
+                        "ids": { "trakt": 456, "imdb": "tt0306414", "tvdb": 79126 }
+                    }
+                }]));
+        });
+
+        let movies = client(&server)
+            .execute(UserFavoriteMoviesEndpoint {
+                access_token: "at".into(),
+                username: "remux-user".into(),
+                page: 1,
+                limit: 100,
+            })
+            .await
+            .unwrap();
+        assert_eq!(movies.len(), 1);
+        assert_eq!(
+            movies[0]
+                .movie
+                .ids
+                .imdb
+                .as_deref(),
+            Some("tt1160419")
+        );
+        assert!(
+            movies[0]
+                .favorited_at
+                .is_some()
+        );
+
+        let shows = client(&server)
+            .execute(UserFavoriteShowsEndpoint {
+                access_token: "at".into(),
+                username: "remux-user".into(),
+                page: 1,
+                limit: 100,
+            })
+            .await
+            .unwrap();
+        assert_eq!(shows.len(), 1);
+        assert_eq!(
+            shows[0]
+                .show
+                .ids
+                .tvdb,
+            Some(79126)
         );
     }
 

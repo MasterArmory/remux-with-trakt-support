@@ -483,6 +483,64 @@ impl Endpoint for UserListsEndpoint {
     }
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FavoriteMovieEntry {
+    #[serde(default)]
+    pub favorited_at: Option<String>,
+    pub movie: TraktMovie,
+}
+
+#[derive(Debug, Clone)]
+pub struct UserFavoriteMoviesEndpoint {
+    pub username: String,
+    pub page: u32,
+    pub limit: u32,
+}
+
+impl Endpoint for UserFavoriteMoviesEndpoint {
+    type Output = Vec<FavoriteMovieEntry>;
+
+    fn path(&self) -> String {
+        format!("users/{}/favorites/movies", self.username)
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        PageParams {
+            page: self.page,
+            limit: self.limit,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FavoriteShowEntry {
+    #[serde(default)]
+    pub favorited_at: Option<String>,
+    pub show: TraktShow,
+}
+
+#[derive(Debug, Clone)]
+pub struct UserFavoriteShowsEndpoint {
+    pub username: String,
+    pub page: u32,
+    pub limit: u32,
+}
+
+impl Endpoint for UserFavoriteShowsEndpoint {
+    type Output = Vec<FavoriteShowEntry>;
+
+    fn path(&self) -> String {
+        format!("users/{}/favorites/shows", self.username)
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        PageParams {
+            page: self.page,
+            limit: self.limit,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrobbleAction {
     Start,
@@ -1231,6 +1289,83 @@ mod tests {
         };
         assert_eq!(endpoint.path(), "users/remux-user/lists");
         assert_eq!(endpoint.method(), Method::GET);
+    }
+
+    #[test]
+    fn user_favorite_movies_endpoint_targets_the_users_favorites_and_pages() {
+        let endpoint = UserFavoriteMoviesEndpoint {
+            username: "remux-user".into(),
+            page: 2,
+            limit: 100,
+        };
+        assert_eq!(endpoint.path(), "users/remux-user/favorites/movies");
+        assert_eq!(endpoint.method(), Method::GET);
+        assert_eq!(
+            endpoint.query(),
+            vec![
+                ("page".to_string(), "2".to_string()),
+                ("limit".to_string(), "100".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn user_favorite_shows_endpoint_targets_the_users_favorites() {
+        let endpoint = UserFavoriteShowsEndpoint {
+            username: "remux-user".into(),
+            page: 1,
+            limit: 100,
+        };
+        assert_eq!(endpoint.path(), "users/remux-user/favorites/shows");
+        assert_eq!(endpoint.method(), Method::GET);
+    }
+
+    #[test]
+    fn favorite_entries_deserialize_the_wrapped_movie_and_show() {
+        let movies: Vec<FavoriteMovieEntry> = serde_json::from_str(
+            r#"[
+                {
+                    "favorited_at": "2024-05-01T12:00:00.000Z",
+                    "movie": {
+                        "title": "Dune",
+                        "year": 2021,
+                        "ids": { "trakt": 123, "imdb": "tt1160419", "tmdb": 438631 }
+                    }
+                }
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(movies.len(), 1);
+        assert_eq!(
+            movies[0]
+                .movie
+                .ids
+                .imdb
+                .as_deref(),
+            Some("tt1160419")
+        );
+
+        let shows: Vec<FavoriteShowEntry> = serde_json::from_str(
+            r#"[
+                {
+                    "favorited_at": "2024-05-02T12:00:00.000Z",
+                    "show": {
+                        "title": "The Wire",
+                        "year": 2002,
+                        "ids": { "trakt": 456, "imdb": "tt0306414", "tvdb": 79126 }
+                    }
+                }
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(shows.len(), 1);
+        assert_eq!(
+            shows[0]
+                .show
+                .ids
+                .tvdb,
+            Some(79126)
+        );
     }
 
     #[test]

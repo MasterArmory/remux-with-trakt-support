@@ -32,10 +32,10 @@ use crate::{
             ScrobbleAction, ScrobbleBody, ScrobbleEndpoint, SyncFavoritesEndpoint,
             SyncHistoryEndpoint, SyncItems, SyncRatingsEndpoint, SyncWatchlistEndpoint,
             TokenResponse, TraktEpisode, TraktItemIds, TraktMovie, TraktShow,
-            TraktUserList, UserListsEndpoint, UserSettingsEndpoint,
-            WatchedMoviesEndpoint, WatchedShowsEndpoint, WatchingEndpoint,
-            WatchlistEndpoint, WatchlistEntry, playback_progress_percent,
-            trakt_user_client,
+            TraktUserList, UserFavoriteMoviesEndpoint, UserFavoriteShowsEndpoint,
+            UserListsEndpoint, UserSettingsEndpoint, WatchedMoviesEndpoint,
+            WatchedShowsEndpoint, WatchingEndpoint, WatchlistEndpoint, WatchlistEntry,
+            playback_progress_percent, trakt_user_client,
         },
     },
 };
@@ -474,6 +474,63 @@ fn ids_to_external(ids: &TraktItemIds) -> db::ExternalIds {
     }
 }
 
+/// Whether two external-id sets name the same movie or show: any shared
+/// provider id is identity enough (every state merged here was built from
+/// Trakt ids, so the providers line up).
+fn same_item(a: &db::ExternalIds, b: &db::ExternalIds) -> bool {
+    (a.imdb
+        .is_some()
+        && a.imdb == b.imdb)
+        || (a
+            .tmdb
+            .is_some()
+            && a.tmdb == b.tmdb)
+        || (a
+            .tvdb
+            .is_some()
+            && a.tvdb == b.tvdb)
+}
+
+/// Merge Trakt favorites into pulled remote states: a favorited item's
+/// movie/show-level state (no season/episode — Trakt favorites live on the
+/// movie or show, never an episode) gets `favorite: Some(true)`, and a
+/// favorite with no state yet gets one appended, the way ratings arrive.
+/// Additive only: an item absent from Trakt's favorites is never
+/// un-favorited locally. That mirrors the rest of the pull — absence in a
+/// ratings or watched response clears nothing either, and the watchlist
+/// pull likewise only ever applies what the provider lists.
+fn merge_favorites(out: &mut Vec<RemoteWatch>, favorites: &[db::ExternalIds]) {
+    for fav in favorites {
+        let mut found = false;
+        for watch in out.iter_mut() {
+            if watch
+                .season
+                .is_none()
+                && watch
+                    .episode
+                    .is_none()
+                && same_item(&watch.ids, fav)
+            {
+                watch.favorite = Some(true);
+                found = true;
+            }
+        }
+        if !found {
+            out.push(RemoteWatch {
+                ids: fav.clone(),
+                season: None,
+                episode: None,
+                watched: false,
+                position_ticks: None,
+                progress_percent: None,
+                watched_at: None,
+                favorite: Some(true),
+                rating: None,
+            });
+        }
+    }
+}
+
 fn progress_to_ticks(percent: f64, runtime_ticks: Option<i64>) -> Option<i64> {
     let runtime = runtime_ticks.filter(|r| *r > 0)?;
     Some(((percent / 100.0) * runtime as f64).round() as i64)
@@ -497,6 +554,83 @@ impl TraktAddon {
             .execute(endpoint)
             .await
             .map_err(map_error)
+    }
+
+    /// The user's Trakt favorites (movies and shows) as external ids, from
+    /// `users/{username}/favorites/...` — the username comes from the same
+    /// settings lookup `pull_lists` uses.
+    async fn pull_favorite_ids(
+        &self,
+        token: Option<&str>,
+    ) -> MediaTrackerResult<Vec<db::ExternalIds>> {
+        let settings = self
+            .execute(token, UserSettingsEndpoint)
+            .await?;
+        let username = settings
+            .user
+            .username
+            .filter(|username| !username.is_empty())
+            .ok_or_else(|| {
+                MediaTrackerError::permanent(
+                    "Trakt user settings did not include a username",
+                )
+            })?;
+        let mut ids = Vec::new();
+        for page in 1..=20 {
+            let entries = self
+                .execute(
+                    token,
+                    UserFavoriteMoviesEndpoint {
+                        username: username.clone(),
+                        page,
+                        limit: 100,
+                    },
+                )
+                .await?;
+            let n = entries.len();
+            ids.extend(
+                entries
+                    .into_iter()
+                    .map(|entry| {
+                        ids_to_external(
+                            &entry
+                                .movie
+                                .ids,
+                        )
+                    }),
+            );
+            if n < 100 {
+                break;
+            }
+        }
+        for page in 1..=20 {
+            let entries = self
+                .execute(
+                    token,
+                    UserFavoriteShowsEndpoint {
+                        username: username.clone(),
+                        page,
+                        limit: 100,
+                    },
+                )
+                .await?;
+            let n = entries.len();
+            ids.extend(
+                entries
+                    .into_iter()
+                    .map(|entry| {
+                        ids_to_external(
+                            &entry
+                                .show
+                                .ids,
+                        )
+                    }),
+            );
+            if n < 100 {
+                break;
+            }
+        }
+        Ok(ids)
     }
 
     fn progress(
@@ -732,7 +866,7 @@ impl MediaTrackerAddon for TraktAddon {
             history_import: true,
             progress_import: true,
             watch_state_sync: SyncDirection::Both,
-            favorites: SyncDirection::Push,
+            favorites: SyncDirection::Both,
             ratings: SyncDirection::Both,
             watchlist: SyncDirection::Both,
             lists_import: true,
@@ -1298,6 +1432,19 @@ impl MediaTrackerAddon for TraktAddon {
             }
         }
 
+        // Favorites pull (the inbound half of favorites: Both). Best-effort
+        // like the watching fetch above: a favorites hiccup must not fail
+        // the watched-state import.
+        match self
+            .pull_favorite_ids(token)
+            .await
+        {
+            Ok(favorites) => merge_favorites(&mut out, &favorites),
+            Err(error) => {
+                warn!(%error, "Trakt favorites pull failed, skipping");
+            }
+        }
+
         Ok(out)
     }
 
@@ -1471,6 +1618,7 @@ mod tests {
         assert!(declared.history_import);
         assert!(declared.supports(MediaTrackerEventKind::PlaybackStop));
         assert_eq!(declared.watchlist, SyncDirection::Both);
+        assert_eq!(declared.favorites, SyncDirection::Both);
         assert!(declared.lists_import);
         assert_eq!(declared.watch_state_sync, SyncDirection::Both);
         assert!(
@@ -1530,6 +1678,75 @@ mod tests {
             body.movie
                 .is_none()
         );
+    }
+
+    fn watch(imdb: &str, season: Option<i64>, episode: Option<i64>) -> RemoteWatch {
+        RemoteWatch {
+            ids: db::ExternalIds {
+                imdb: db::NonEmptyString::try_new(imdb).ok(),
+                ..Default::default()
+            },
+            season,
+            episode,
+            watched: false,
+            position_ticks: None,
+            progress_percent: None,
+            watched_at: None,
+            favorite: None,
+            rating: None,
+        }
+    }
+
+    fn fav_ids(imdb: &str) -> db::ExternalIds {
+        db::ExternalIds {
+            imdb: db::NonEmptyString::try_new(imdb).ok(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn favorites_merge_marks_the_existing_movie_state() {
+        let mut out = vec![watch("tt1160419", None, None)];
+        merge_favorites(&mut out, &[fav_ids("tt1160419")]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].favorite, Some(true));
+    }
+
+    #[test]
+    fn favorites_merge_appends_a_state_for_an_unseen_favorite() {
+        let mut out = vec![watch("tt1160419", None, None)];
+        merge_favorites(&mut out, &[fav_ids("tt0306414")]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].favorite, None);
+        assert_eq!(out[1].favorite, Some(true));
+        assert!(!out[1].watched);
+    }
+
+    #[test]
+    fn favorites_merge_skips_episode_states_and_never_clears() {
+        // The show's only pulled state is episode-level: the favorite must
+        // land on an appended show-level state, not on the episode.
+        let mut out = vec![watch("tt0306414", Some(1), Some(1))];
+        let mut already = watch("tt0903747", None, None);
+        already.favorite = Some(true);
+        out.push(already);
+        merge_favorites(&mut out, &[fav_ids("tt0306414")]);
+        assert_eq!(out[0].favorite, None);
+        // Not in Trakt's list: a local favorite is left alone (additive only).
+        assert_eq!(out[1].favorite, Some(true));
+        let appended = out
+            .iter()
+            .find(|w| {
+                w.season
+                    .is_none()
+                    && w.ids
+                        .imdb
+                        .as_ref()
+                        .map(|s| s.as_str())
+                        == Some("tt0306414")
+            })
+            .expect("show-level favorite state appended");
+        assert_eq!(appended.favorite, Some(true));
     }
 
     #[test]

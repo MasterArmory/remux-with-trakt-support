@@ -9546,7 +9546,10 @@ pub fn apply_filter_rules(
 /// [`apply_filter_rules`] for a user's *policy* filter. Policy `CollectionId`
 /// rules hide collection rows from browse views (`collection_visibility_filters`);
 /// they never describe media, whose ids are never collection ids, so applying
-/// them here would match nothing and empty every content query.
+/// them here would match nothing and empty every content query. Policy
+/// `CollectionMember` rules are stripped for the opposite reason: they were
+/// historically no-ops in content queries, and honoring them now would start
+/// filtering a user's browsing based on rules saved while they did nothing.
 fn apply_policy_filter_rules(
     qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
     policy: &remux_sdks::remux::CollectionFilter,
@@ -9569,7 +9572,13 @@ fn apply_policy_filter_rules(
                 rules: g
                     .rules
                     .iter()
-                    .filter(|r| !matches!(r, FilterRule::CollectionId { .. }))
+                    .filter(|r| {
+                        !matches!(
+                            r,
+                            FilterRule::CollectionId { .. }
+                                | FilterRule::CollectionMember { .. }
+                        )
+                    })
                     .cloned()
                     .collect(),
             })
@@ -10040,12 +10049,29 @@ fn filter_rule_to_sql(
             let sql = "media.parent_id IS NOT NULL".to_string();
             Some((sql, !value))
         }
-        // Disabled: only ever matches manual collections (media_relations has
-        // no rows for smart collections — their contents are computed from
-        // their own filter at query time, never materialized), so this
-        // silently filtered nothing for anyone using it on a smart collection.
-        // No-op regardless of content so any rule already saved in a user's
-        // policy stops being applied rather than half-working.
+        // Matches items stored as members of the given collections or
+        // playlists: media_relations carries one row per member for manual
+        // collections (role 'collection') and for playlists (role
+        // 'playlist'). A smart collection has no stored membership — its
+        // contents are computed from its own filter — so naming one here
+        // matches nothing. User *policies* never reach this arm:
+        // `apply_policy_filter_rules` strips CollectionMember rules so a
+        // rule saved in a policy keeps its historical no-op behavior there
+        // rather than starting to filter content.
+        R::CollectionMember { op, collection_ids } if !collection_ids.is_empty() => {
+            let in_clause = collection_ids
+                .iter()
+                .map(|id| format!("X'{}'", id.simple()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "media.id IN (SELECT mr.right_media_id FROM media_relations mr \
+                 WHERE mr.role IN ('collection', 'playlist') \
+                 AND mr.left_media_id IN ({in_clause}))"
+            );
+            let negated = matches!(op, SetOp::IsNot | SetOp::NotIn);
+            Some((sql, negated))
+        }
         R::CollectionMember { .. } => None,
         // Matches a collection row by its own id: how a smart collection of
         // collections picks its members. A user *policy* uses the same rule to
@@ -14011,7 +14037,9 @@ mod tests {
         let (_server, guard) = crate::integration_test::new_test_server()
             .await
             .unwrap();
-        let db = &guard.0.db;
+        let db = &guard
+            .0
+            .db;
         let uid = uuid::Uuid::new_v4();
 
         let rows = [
@@ -14021,15 +14049,16 @@ mod tests {
             ("Future release", Some(30), None, false),
             ("No date", None, None, false),
         ];
-        for (i, (title, released, digital, _)) in rows.iter().enumerate() {
-            let mut m = media_row(
-                MediaKind::Movie,
-                title,
-                &format!("tt99930{:02}", i),
-            );
+        for (i, (title, released, digital, _)) in rows
+            .iter()
+            .enumerate()
+        {
+            let mut m = media_row(MediaKind::Movie, title, &format!("tt99930{:02}", i));
             m.released_at = released.map(days_from_now);
             m.digital_released_at = digital.map(days_from_now);
-            m.save(db).await.unwrap();
+            m.save(db)
+                .await
+                .unwrap();
         }
 
         let titles = filter_rule_titles(
@@ -14039,11 +14068,7 @@ mod tests {
         )
         .await;
         for (title, _, _, expected) in &rows {
-            assert_eq!(
-                titles.contains(&title.to_string()),
-                *expected,
-                "{title}"
-            );
+            assert_eq!(titles.contains(&title.to_string()), *expected, "{title}");
         }
     }
 
@@ -14054,17 +14079,25 @@ mod tests {
         let (_server, guard) = crate::integration_test::new_test_server()
             .await
             .unwrap();
-        let db = &guard.0.db;
+        let db = &guard
+            .0
+            .db;
         let uid = uuid::Uuid::new_v4();
 
         let mut fresh = media_row(MediaKind::Movie, "Added last week", "tt9993101");
         fresh.created_at = days_from_now(-7);
         fresh.released_at = Some(days_from_now(-3650));
-        fresh.save(db).await.unwrap();
+        fresh
+            .save(db)
+            .await
+            .unwrap();
         let mut stale = media_row(MediaKind::Movie, "Added last year", "tt9993102");
         stale.created_at = days_from_now(-400);
         stale.released_at = Some(days_from_now(-30));
-        stale.save(db).await.unwrap();
+        stale
+            .save(db)
+            .await
+            .unwrap();
 
         let titles = filter_rule_titles(
             db,
@@ -16416,6 +16449,149 @@ mod played_filter_plan_tests {
         );
         let plan = plan_with_sampled_stats(&sql, None).await;
         assert_rollup_starts_from_play_state(&plan);
+    }
+}
+
+#[cfg(test)]
+mod collection_member_filter_tests {
+    use super::*;
+    use crate::integration_test::new_test_server;
+    use remux_sdks::remux::SetOp;
+
+    fn next_imdb() -> String {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        format!("tt777{:04}", NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    async fn movie(db: &sqlx::SqlitePool, title: &str) -> Media {
+        let mut m = Media {
+            id: Uuid::new_v4(),
+            title: title.into(),
+            kind: MediaKind::Movie,
+            external_ids: ExternalIds {
+                imdb: NonEmptyString::try_new(next_imdb()).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        m.save(db)
+            .await
+            .unwrap();
+        m
+    }
+
+    async fn container(db: &sqlx::SqlitePool, title: &str, kind: MediaKind) -> Media {
+        let mut m = Media {
+            id: Uuid::new_v4(),
+            title: title.into(),
+            kind,
+            external_ids: ExternalIds {
+                imdb: NonEmptyString::try_new(next_imdb()).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        m.save(db)
+            .await
+            .unwrap();
+        m
+    }
+
+    async fn link(
+        db: &sqlx::SqlitePool,
+        container: &Media,
+        item: &Media,
+        role: RelationRole,
+    ) {
+        MediaRelation::upsert(
+            db,
+            &[MediaRelation {
+                left_media_id: container.id,
+                right_media_id: item.id,
+                role: Some(role),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Titles of movies the rule fragment selects, negation applied the way
+    /// `apply_filter_rules` applies it.
+    async fn matching_titles(
+        db: &sqlx::SqlitePool,
+        rule: &remux_sdks::remux::FilterRule,
+    ) -> Vec<String> {
+        let (rule_sql, negated) = filter_rule_to_sql(rule, None, false).unwrap();
+        let clause = if negated {
+            format!("NOT ({rule_sql})")
+        } else {
+            rule_sql
+        };
+        sqlx::query_scalar(&format!(
+            "SELECT title FROM media WHERE kind = 'movie' AND {clause} ORDER BY title"
+        ))
+        .fetch_all(db)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn collection_member_matches_manual_collection_members_only() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+
+        let collection = container(db, "Manual", MediaKind::Collection).await;
+        let member = movie(db, "Member Movie").await;
+        movie(db, "Outsider Movie").await;
+        link(db, &collection, &member, RelationRole::Collection).await;
+
+        let rule = remux_sdks::remux::FilterRule::CollectionMember {
+            op: SetOp::Is,
+            collection_ids: vec![collection.id],
+        };
+        assert_eq!(matching_titles(db, &rule).await, vec!["Member Movie"]);
+
+        let negated = remux_sdks::remux::FilterRule::CollectionMember {
+            op: SetOp::IsNot,
+            collection_ids: vec![collection.id],
+        };
+        assert_eq!(matching_titles(db, &negated).await, vec!["Outsider Movie"]);
+    }
+
+    #[tokio::test]
+    async fn collection_member_matches_playlist_members() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+
+        let playlist = container(db, "Playlist", MediaKind::Playlist).await;
+        let member = movie(db, "Playlist Movie").await;
+        movie(db, "Other Movie").await;
+        link(db, &playlist, &member, RelationRole::Playlist).await;
+
+        let rule = remux_sdks::remux::FilterRule::CollectionMember {
+            op: SetOp::Is,
+            collection_ids: vec![playlist.id],
+        };
+        assert_eq!(matching_titles(db, &rule).await, vec!["Playlist Movie"]);
+    }
+
+    #[test]
+    fn collection_member_with_no_ids_is_no_rule() {
+        let rule = remux_sdks::remux::FilterRule::CollectionMember {
+            op: SetOp::Is,
+            collection_ids: vec![],
+        };
+        assert!(filter_rule_to_sql(&rule, None, false).is_none());
     }
 }
 

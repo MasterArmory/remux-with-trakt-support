@@ -9468,7 +9468,10 @@ fn push_played_filter<'a>(
 /// Called once for both the count and records builders inside `get_by_filter`.
 ///
 /// # SQL strategy per field
-/// - `year` / `rating_*` / `certification` — direct column comparison
+/// - `year` / `rating_critic` / `certification` — direct column comparison
+/// - `original_language` / `rating_audience` — column comparison, with a
+///   series fallback for seasons/episodes whose own value is NULL
+///   (see `inherited` in `filter_rule_to_sql`)
 /// - `tag` — `media.id IN (SELECT media_id FROM media_tags WHERE ...)`
 /// - `genre` / `studio` / `country` / `person` — `media.id IN (SELECT left_media_id FROM media_relations JOIN media WHERE ...)`
 /// - `catalog` / `collection_member` — `media.id IN (SELECT right_media_id FROM media_relations WHERE ...)`
@@ -9817,6 +9820,23 @@ fn filter_rule_to_sql(
         Some(items.join(", "))
     }
 
+    // A rule sees a Season/Episode through its series when the row's own
+    // value is NULL: episodes are never populated with a language of their
+    // own (and their ratings are often placeholders), so without the
+    // fallback no language rule could ever match an episode and a policy
+    // or smart filter would empty Continue Watching / Next Up. The series
+    // is the row `grandparent_id` points at — an episode's grandparent, a
+    // season's parent — the same resolution `next_up_candidates` uses.
+    // Any other kind, and any row whose own value is set, is unaffected:
+    // the subquery finds no parent, or the COALESCE keeps the own value.
+    fn inherited(column: &str) -> String {
+        format!(
+            "COALESCE({column}, (SELECT p.{column} FROM media p \
+             WHERE p.id = COALESCE(media.grandparent_id, media.parent_id) \
+             AND media.kind IN ('episode', 'season')))"
+        )
+    }
+
     match rule {
         R::Year { op, value } => {
             let negated = *op == NumericOp::NotEq;
@@ -9835,12 +9855,13 @@ fn filter_rule_to_sql(
         }
         R::RatingAudience { op, value } => {
             let negated = *op == NumericOp::NotEq;
+            let rating = inherited("rating_audience");
             let sql = match op {
                 NumericOp::Eq | NumericOp::NotEq => {
-                    format!("rating_audience = {value}")
+                    format!("{rating} = {value}")
                 }
-                NumericOp::Gt => format!("rating_audience > {value}"),
-                NumericOp::Lt => format!("rating_audience < {value}"),
+                NumericOp::Gt => format!("{rating} > {value}"),
+                NumericOp::Lt => format!("{rating} < {value}"),
             };
             Some((sql, negated))
         }
@@ -9912,17 +9933,18 @@ fn filter_rule_to_sql(
         }
         R::OriginalLanguage { op, values } => {
             let negated = matches!(op, SetOp::IsNot | SetOp::NotIn);
+            let language = inherited("original_language");
             let sql = match op {
                 SetOp::Is | SetOp::IsNot => {
                     let v = esc(values
                         .first()
                         .map(|s| s.as_str())
                         .unwrap_or(""));
-                    format!("lower(original_language) = lower('{v}')")
+                    format!("lower({language}) = lower('{v}')")
                 }
                 SetOp::In | SetOp::NotIn => {
                     let list = in_list(values)?;
-                    format!("lower(original_language) IN ({list})")
+                    format!("lower({language}) IN ({list})")
                 }
             };
             Some((sql, negated))
@@ -16874,5 +16896,327 @@ mod trailer_tests {
                 .trailers,
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod episode_series_filter_fallback_tests {
+    use super::*;
+    use crate::integration_test::new_test_server;
+    use remux_sdks::remux::{NumericOp, SetOp};
+
+    fn next_imdb() -> String {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        format!("tt888{:04}", NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    async fn item(
+        db: &sqlx::SqlitePool,
+        title: &str,
+        kind: MediaKind,
+        language: Option<&str>,
+        rating: Option<f64>,
+    ) -> Media {
+        let mut m = Media {
+            id: Uuid::new_v4(),
+            title: title.into(),
+            kind,
+            original_language: language.map(str::to_string),
+            rating_audience: rating,
+            external_ids: ExternalIds {
+                imdb: NonEmptyString::try_new(next_imdb()).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        m.save(db)
+            .await
+            .unwrap();
+        m
+    }
+
+    /// A series with one season and one episode, wired the way the importer
+    /// wires them (episode's parent is the season, its grandparent the
+    /// series). The episode carries no language/rating of its own unless
+    /// told otherwise.
+    async fn series_with_episode(
+        db: &sqlx::SqlitePool,
+        name: &str,
+        series_language: Option<&str>,
+        series_rating: Option<f64>,
+        episode_language: Option<&str>,
+        episode_rating: Option<f64>,
+    ) {
+        let series = item(
+            db,
+            &format!("{name} Series"),
+            MediaKind::Series,
+            series_language,
+            series_rating,
+        )
+        .await;
+        let mut season = Media {
+            id: Uuid::new_v4(),
+            title: format!("{name} Season"),
+            kind: MediaKind::Season,
+            idx: Some(1),
+            parent_id: Some(series.id),
+            grandparent_id: Some(series.id),
+            external_ids: ExternalIds {
+                imdb: NonEmptyString::try_new(next_imdb()).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        season
+            .save(db)
+            .await
+            .unwrap();
+        let mut episode = Media {
+            id: Uuid::new_v4(),
+            title: format!("{name} Episode"),
+            kind: MediaKind::Episode,
+            idx: Some(1),
+            parent_idx: Some(1),
+            parent_id: Some(season.id),
+            grandparent_id: Some(series.id),
+            original_language: episode_language.map(str::to_string),
+            rating_audience: episode_rating,
+            external_ids: ExternalIds {
+                imdb: NonEmptyString::try_new(next_imdb()).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        episode
+            .save(db)
+            .await
+            .unwrap();
+    }
+
+    /// Titles of episodes the rule fragment selects, negation applied the
+    /// way `apply_filter_rules` applies it.
+    async fn matching_episodes(
+        db: &sqlx::SqlitePool,
+        rule: &remux_sdks::remux::FilterRule,
+    ) -> Vec<String> {
+        let (rule_sql, negated) = filter_rule_to_sql(rule, None, false).unwrap();
+        let clause = if negated {
+            format!("NOT ({rule_sql})")
+        } else {
+            rule_sql
+        };
+        sqlx::query_scalar(&format!(
+            "SELECT title FROM media WHERE kind = 'episode' AND {clause} ORDER BY title"
+        ))
+        .fetch_all(db)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn episode_inherits_series_language() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+
+        series_with_episode(db, "English", Some("en"), None, None, None).await;
+        series_with_episode(db, "French", Some("fr"), None, None, None).await;
+
+        let rule = remux_sdks::remux::FilterRule::OriginalLanguage {
+            op: SetOp::Is,
+            values: vec!["en".to_string()],
+        };
+        assert_eq!(matching_episodes(db, &rule).await, vec!["English Episode"]);
+
+        let rule_in = remux_sdks::remux::FilterRule::OriginalLanguage {
+            op: SetOp::In,
+            values: vec!["en".to_string(), "fr".to_string()],
+        };
+        assert_eq!(
+            matching_episodes(db, &rule_in).await,
+            vec!["English Episode", "French Episode"]
+        );
+    }
+
+    #[tokio::test]
+    async fn episode_of_low_rated_non_english_series_fails_policy_group() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+
+        series_with_episode(db, "German", Some("de"), Some(7.0), None, None).await;
+
+        // Richard's policy shape — English, unknown language, or a
+        // standout — applied the way the server applies a filter.
+        let filter = remux_sdks::remux::CollectionFilter {
+            match_mode: remux_sdks::remux::FilterMatchMode::All,
+            groups: vec![remux_sdks::remux::FilterGroup {
+                match_mode: remux_sdks::remux::FilterMatchMode::Any,
+                rules: vec![
+                    remux_sdks::remux::FilterRule::OriginalLanguage {
+                        op: SetOp::Is,
+                        values: vec!["en".to_string()],
+                    },
+                    remux_sdks::remux::FilterRule::OriginalLanguage {
+                        op: SetOp::Is,
+                        values: vec!["".to_string()],
+                    },
+                    remux_sdks::remux::FilterRule::RatingAudience {
+                        op: NumericOp::Gt,
+                        value: 7.9,
+                    },
+                ],
+            }],
+        };
+        let mut qb =
+            sqlx::QueryBuilder::new("SELECT id FROM media WHERE kind = 'episode'");
+        apply_filter_rules(&mut qb, &filter, None, false);
+        let ids: Vec<Uuid> = qb
+            .build_query_scalar()
+            .fetch_all(db)
+            .await
+            .unwrap();
+        assert!(ids.is_empty(), "episode should be filtered out: {ids:?}");
+    }
+
+    #[tokio::test]
+    async fn episode_of_standout_non_english_series_passes() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+
+        series_with_episode(db, "Korean", Some("ko"), Some(8.5), None, None).await;
+
+        let rule = remux_sdks::remux::FilterRule::RatingAudience {
+            op: NumericOp::Gt,
+            value: 7.9,
+        };
+        assert_eq!(matching_episodes(db, &rule).await, vec!["Korean Episode"]);
+    }
+
+    #[tokio::test]
+    async fn episodes_own_rating_wins_over_series() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+
+        // Series would fail the standout bar; the episode's own rating passes.
+        series_with_episode(db, "Mixed", Some("de"), Some(6.0), None, Some(8.4)).await;
+        // And the reverse: series is a standout, the episode's own low
+        // rating is what counts, so it fails.
+        series_with_episode(db, "Reverse", Some("de"), Some(9.1), None, Some(6.2))
+            .await;
+
+        let rule = remux_sdks::remux::FilterRule::RatingAudience {
+            op: NumericOp::Gt,
+            value: 7.9,
+        };
+        assert_eq!(matching_episodes(db, &rule).await, vec!["Mixed Episode"]);
+    }
+
+    #[tokio::test]
+    async fn movies_and_series_evaluate_as_before() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+
+        item(db, "English Movie", MediaKind::Movie, Some("en"), Some(8.6)).await;
+        item(db, "French Movie", MediaKind::Movie, Some("fr"), Some(6.4)).await;
+        item(db, "Silent Movie", MediaKind::Movie, None, None).await;
+        item(
+            db,
+            "English Series",
+            MediaKind::Series,
+            Some("en"),
+            Some(9.0),
+        )
+        .await;
+
+        let (rule_sql, negated) = filter_rule_to_sql(
+            &remux_sdks::remux::FilterRule::OriginalLanguage {
+                op: SetOp::Is,
+                values: vec!["en".to_string()],
+            },
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(!negated);
+        let titles: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT title FROM media WHERE kind IN ('movie', 'series') AND {rule_sql} ORDER BY title"
+        ))
+        .fetch_all(db)
+        .await
+        .unwrap();
+        assert_eq!(titles, vec!["English Movie", "English Series"]);
+
+        // A NULL-language movie still does not match an empty-language
+        // rule: no parent to inherit from, exactly as before.
+        let (rule_sql, _) = filter_rule_to_sql(
+            &remux_sdks::remux::FilterRule::OriginalLanguage {
+                op: SetOp::Is,
+                values: vec!["".to_string()],
+            },
+            None,
+            false,
+        )
+        .unwrap();
+        let titles: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT title FROM media WHERE kind = 'movie' AND {rule_sql} ORDER BY title"
+        ))
+        .fetch_all(db)
+        .await
+        .unwrap();
+        assert!(
+            titles.is_empty(),
+            "NULL language must not match '': {titles:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn season_inherits_series_language_too() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+
+        series_with_episode(db, "English", Some("en"), None, None, None).await;
+
+        let (rule_sql, negated) = filter_rule_to_sql(
+            &remux_sdks::remux::FilterRule::OriginalLanguage {
+                op: SetOp::Is,
+                values: vec!["en".to_string()],
+            },
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(!negated);
+        let titles: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT title FROM media WHERE kind = 'season' AND {rule_sql}"
+        ))
+        .fetch_all(db)
+        .await
+        .unwrap();
+        assert_eq!(titles, vec!["English Season"]);
     }
 }

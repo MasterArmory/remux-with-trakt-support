@@ -1026,6 +1026,8 @@ pub fn CollectionForm(
                             collection_kind: Some(ck),
                             promoted: Some(prm),
                             sort_order: Some(new_sort_order),
+                            collection_window_start_md: None,
+                            collection_window_end_md: None,
                         },
                     })
                     .await

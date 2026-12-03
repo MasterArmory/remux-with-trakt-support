@@ -490,6 +490,8 @@ async fn invalidate_collection_images(ctx: &AppContext) {
         kind: Some(vec![db::MediaKind::Collection]),
         limit: Some(INVALIDATE_PAGE_SIZE),
         total_count: true,
+        // Operator scan: every collection, in or out of its seasonal window.
+        ignore_collection_windows: true,
         ..Default::default()
     };
     let Ok(result) = db::Media::get_by_filter(&ctx.db, &filter).await else {
@@ -527,6 +529,7 @@ async fn invalidate_collection_images(ctx: &AppContext) {
                 kind: Some(vec![db::MediaKind::Collection]),
                 limit: Some(INVALIDATE_PAGE_SIZE),
                 offset: Some(offset),
+                ignore_collection_windows: true,
                 ..Default::default()
             };
             let Ok(page) = db::Media::get_by_filter(&ctx.db, &filter).await else {

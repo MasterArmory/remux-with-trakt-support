@@ -47,6 +47,10 @@ const HISTORY_PAGE_LIMIT: u32 = 250;
 /// 25,000 plays. Trakt allows a user 500 reads per 5 minutes, so even this
 /// many pages stays well inside one window.
 const MAX_HISTORY_PAGES: u32 = 100;
+/// Favourites are paged like history, but a favourites list is a curation,
+/// not a log: twenty pages is far past any real one.
+const FAVORITES_PAGE_LIMIT: u32 = 100;
+const MAX_FAVORITE_PAGES: u32 = 20;
 
 pub struct TraktPreset;
 
@@ -474,6 +478,67 @@ fn paused(item: &trakt::PlaybackItem) -> Option<RemoteWatch> {
     })
 }
 
+/// A Trakt favourite as a state of its own: no play, no position, just the
+/// favourite flag on the movie or the show itself.
+fn favorite(ids: &trakt::TraktItemIds) -> RemoteWatch {
+    RemoteWatch {
+        ids: ext_ids(ids),
+        provider_id: provider_id(ids),
+        season: None,
+        episode: None,
+        watched: false,
+        position_ticks: None,
+        watched_at: None,
+        favorite: Some(true),
+        rating: None,
+    }
+}
+
+/// Whether two external-id sets name the same movie or show: any shared
+/// provider id is identity enough (every state merged here was built from
+/// Trakt ids, so the providers line up).
+fn same_item(a: &db::ExternalIds, b: &db::ExternalIds) -> bool {
+    (a.imdb
+        .is_some()
+        && a.imdb == b.imdb)
+        || (a
+            .tmdb
+            .is_some()
+            && a.tmdb == b.tmdb)
+        || (a
+            .tvdb
+            .is_some()
+            && a.tvdb == b.tvdb)
+}
+
+/// Merge Trakt favourites into the pulled states: a favourited item's
+/// movie/show-level state (no season/episode — Trakt favourites live on
+/// the movie or show, never an episode) gets `favorite: Some(true)`, and a
+/// favourite with no state yet is appended as one. Additive only: an item
+/// absent from Trakt's favourites is never un-favourited locally — absence
+/// in a ratings or watched response clears nothing either.
+fn merge_favorites(out: &mut Vec<RemoteWatch>, favorites: &[RemoteWatch]) {
+    for fav in favorites {
+        let mut found = false;
+        for watch in out.iter_mut() {
+            if watch
+                .season
+                .is_none()
+                && watch
+                    .episode
+                    .is_none()
+                && same_item(&watch.ids, &fav.ids)
+            {
+                watch.favorite = Some(true);
+                found = true;
+            }
+        }
+        if !found {
+            out.push(fav.clone());
+        }
+    }
+}
+
 #[async_trait]
 impl AddonKind for TraktAddon {
     fn id(&self) -> &'static str {
@@ -489,6 +554,7 @@ impl MediaTrackerAddon for TraktAddon {
             history_import: true,
             progress_import: true,
             watch_state_sync: SyncDirection::Both,
+            favorites: SyncDirection::Pull,
             supported_events: PUSHED_EVENTS.to_vec(),
             default_event_filter: PUSHED_EVENTS.to_vec(),
             ..Default::default()
@@ -777,7 +843,9 @@ impl MediaTrackerAddon for TraktAddon {
         };
         let playback = self
             .client
-            .execute(trakt::PlaybackEndpoint { access_token })
+            .execute(trakt::PlaybackEndpoint {
+                access_token: access_token.clone(),
+            })
             .await
             .map_err(map_err)?;
 
@@ -856,6 +924,18 @@ impl MediaTrackerAddon for TraktAddon {
                 .iter()
                 .filter_map(paused),
         );
+        // Favourites pull (the inbound half of `favorites: Pull`).
+        // Best-effort: a favourites hiccup must not fail the watched-state
+        // import, so a failure is logged and the import goes on without.
+        match self
+            .pull_favorites(&access_token)
+            .await
+        {
+            Ok(favorites) => merge_favorites(&mut out, &favorites),
+            Err(error) => {
+                tracing::warn!(%error, "Trakt favorites pull failed, skipping");
+            }
+        }
         Ok(RemoteHistory {
             watches: out,
             complete,
@@ -864,6 +944,86 @@ impl MediaTrackerAddon for TraktAddon {
 }
 
 impl TraktAddon {
+    /// The user's Trakt favourites (movies and shows) as favourite-only
+    /// states, from `users/{username}/favorites/...` — the username comes
+    /// from the same settings lookup `verify` makes.
+    async fn pull_favorites(
+        &self,
+        access_token: &str,
+    ) -> MediaTrackerResult<Vec<RemoteWatch>> {
+        let settings = self
+            .client
+            .execute(trakt::UserSettingsEndpoint {
+                access_token: access_token.to_string(),
+            })
+            .await
+            .map_err(map_err)?;
+        let username = settings
+            .user
+            .username;
+        if username.is_empty() {
+            return Err(MediaTrackerError::permanent(
+                "Trakt user settings did not include a username",
+            ));
+        }
+        let mut out = Vec::new();
+        for page in 1..=MAX_FAVORITE_PAGES {
+            let entries = self
+                .client
+                .execute(trakt::UserFavoriteMoviesEndpoint {
+                    access_token: access_token.to_string(),
+                    username: username.clone(),
+                    page,
+                    limit: FAVORITES_PAGE_LIMIT,
+                })
+                .await
+                .map_err(map_err)?;
+            let short = (entries.len() as u32) < FAVORITES_PAGE_LIMIT;
+            out.extend(
+                entries
+                    .iter()
+                    .map(|entry| {
+                        favorite(
+                            &entry
+                                .movie
+                                .ids,
+                        )
+                    }),
+            );
+            if short {
+                break;
+            }
+        }
+        for page in 1..=MAX_FAVORITE_PAGES {
+            let entries = self
+                .client
+                .execute(trakt::UserFavoriteShowsEndpoint {
+                    access_token: access_token.to_string(),
+                    username: username.clone(),
+                    page,
+                    limit: FAVORITES_PAGE_LIMIT,
+                })
+                .await
+                .map_err(map_err)?;
+            let short = (entries.len() as u32) < FAVORITES_PAGE_LIMIT;
+            out.extend(
+                entries
+                    .iter()
+                    .map(|entry| {
+                        favorite(
+                            &entry
+                                .show
+                                .ids,
+                        )
+                    }),
+            );
+            if short {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     /// Every episode play, page by page, and whether that was all of them. A
     /// page shorter than the first one is the last; the first one shows how
     /// many Trakt really puts on a page.
@@ -957,10 +1117,80 @@ mod tests {
         assert_eq!(caps.auth_flow, AuthFlow::OAuthDeviceCode);
         assert!(caps.history_import && caps.progress_import);
         assert_eq!(caps.watch_state_sync, SyncDirection::Both);
+        assert_eq!(caps.favorites, SyncDirection::Pull);
         // Push is on for a new connection.
         assert_eq!(caps.default_event_filter, caps.supported_events);
         assert!(caps.supports(MediaTrackerEventKind::PlaybackStop));
         assert!(!caps.supports(MediaTrackerEventKind::Rating));
+    }
+
+    fn watch(imdb: &str, season: Option<i64>, episode: Option<i64>) -> RemoteWatch {
+        RemoteWatch {
+            ids: db::ExternalIds {
+                imdb: db::NonEmptyString::try_new(imdb).ok(),
+                ..Default::default()
+            },
+            provider_id: None,
+            season,
+            episode,
+            watched: false,
+            position_ticks: None,
+            watched_at: None,
+            favorite: None,
+            rating: None,
+        }
+    }
+
+    fn fav(imdb: &str) -> RemoteWatch {
+        RemoteWatch {
+            favorite: Some(true),
+            ..watch(imdb, None, None)
+        }
+    }
+
+    #[test]
+    fn favorites_merge_marks_the_existing_movie_state() {
+        let mut out = vec![watch("tt1160419", None, None)];
+        merge_favorites(&mut out, &[fav("tt1160419")]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].favorite, Some(true));
+    }
+
+    #[test]
+    fn favorites_merge_appends_a_state_for_an_unseen_favorite() {
+        let mut out = vec![watch("tt1160419", None, None)];
+        merge_favorites(&mut out, &[fav("tt0306414")]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].favorite, None);
+        assert_eq!(out[1].favorite, Some(true));
+        assert!(!out[1].watched);
+    }
+
+    #[test]
+    fn favorites_merge_skips_episode_states_and_never_clears() {
+        // The show's only pulled state is episode-level: the favorite must
+        // land on an appended show-level state, not on the episode.
+        let mut out = vec![watch("tt0306414", Some(1), Some(1))];
+        let mut already = watch("tt0903747", None, None);
+        already.favorite = Some(true);
+        out.push(already);
+        merge_favorites(&mut out, &[fav("tt0306414")]);
+        assert_eq!(out[0].favorite, None);
+        // Not in Trakt's list: a local favorite is left alone (additive only).
+        assert_eq!(out[1].favorite, Some(true));
+        let appended = out
+            .iter()
+            .find(|w| {
+                w.season
+                    .is_none()
+                    && w.ids
+                        .imdb
+                        .as_ref()
+                        .map(|s| s.as_str())
+                        == Some("tt0306414")
+            })
+            .expect("show-level favorite state appended");
+        assert_eq!(appended.favorite, Some(true));
     }
 
     #[tokio::test]

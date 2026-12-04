@@ -112,6 +112,9 @@ pub async fn resolve_target(
 pub struct ImportSummary {
     pub marked_played: usize,
     pub positions_restored: usize,
+    /// Items this import favourited. A favourite is only ever set: a
+    /// provider no longer listing an item never clears a local one.
+    pub favorited: usize,
     /// Played locally because an earlier import found them watched on the
     /// tracker, and un-played now that it no longer has them. Only with
     /// `mirror_unwatched` on.
@@ -128,10 +131,13 @@ pub struct ImportSummary {
 /// marked played.
 const FULL_IMPORT_EVERY_HOURS: i64 = 24;
 
-/// The local item each provider row names, in order: a movie by its ids, or an
-/// episode by its series' ids plus season and episode numbers. Providers send
-/// one row per episode, so shows, movies and episodes are each resolved in a
-/// few queries for the whole list rather than one per row.
+/// The local item each provider row names, in order: a movie or a series by
+/// its ids, or an episode by its series' ids plus season and episode
+/// numbers. Providers send one row per episode, so shows, movies and
+/// episodes are each resolved in a few queries for the whole list rather
+/// than one per row. A row without episode numbers names the movie or the
+/// series itself: a show-level row (a pulled favourite, say) must land on
+/// the series, not be looked up among movies alone and lost.
 async fn find_local_ids(
     ctx: &AppContext,
     watches: &[&RemoteWatch],
@@ -140,7 +146,7 @@ async fn find_local_ids(
         w.season
             .zip(w.episode)
     };
-    let (episodes, movies): (Vec<_>, Vec<_>) = watches
+    let (episodes, plain): (Vec<_>, Vec<_>) = watches
         .iter()
         .partition(|w| numbers(w).is_some());
     let ids_of = |rows: &[&&RemoteWatch]| -> Vec<db::ExternalIds> {
@@ -154,7 +160,14 @@ async fn find_local_ids(
     let mut movie_ids = db::Media::find_many_by_external_ids(
         &ctx.db,
         &db::MediaKind::Movie,
-        &ids_of(&movies),
+        &ids_of(&plain),
+    )
+    .await?
+    .into_iter();
+    let mut show_ids = db::Media::find_many_by_external_ids(
+        &ctx.db,
+        &db::MediaKind::Series,
+        &ids_of(&plain),
     )
     .await?
     .into_iter();
@@ -185,17 +198,25 @@ async fn find_local_ids(
                         .get(&(series, season, episode))
                         .copied()
                 }),
-            None => movie_ids
-                .next()
-                .flatten(),
+            None => {
+                let movie = movie_ids
+                    .next()
+                    .flatten();
+                let show = show_ids
+                    .next()
+                    .flatten();
+                movie.or(show)
+            }
         })
         .collect())
 }
 
 /// Writes what a provider reported into `user`'s state without ever undoing
 /// local state: a played item stays played, and a local resume point wins over
-/// the remote one, since it came from a real play here. Running it twice
-/// changes nothing the second time.
+/// the remote one, since it came from a real play here. Favourites follow the
+/// same rule: a reported favourite is set, and nothing a provider reports —
+/// or stops reporting — ever clears one. Running it twice changes nothing
+/// the second time.
 ///
 /// Played rows go through [`db::Media::mark_played_at`], so a finished season
 /// or series ends up played exactly as if it had been marked here. They are
@@ -311,7 +332,12 @@ async fn apply_watches(
             && watch
                 .position_ticks
                 .is_some_and(|t| t > 0);
-        if !watch.watched && !restores {
+        // A favourite is set on its own say-so: a row carrying nothing else
+        // (no play, no position) still has work to do here. Only `Some(true)`
+        // acts — a provider not listing an item, or reporting it unfavourited,
+        // never clears a favourite made here.
+        let favorite = watch.favorite == Some(true);
+        if !watch.watched && !restores && !favorite {
             continue;
         }
         // Only ever a reason to skip: a row read before this run's writes can
@@ -321,7 +347,9 @@ async fn apply_watches(
                 || state
                     .played_at
                     .is_some();
-            if is_played || (restores && state.playback_position > 0) {
+            let play_settled = is_played || (restores && state.playback_position > 0);
+            let favorite_settled = !favorite || state.favorite;
+            if play_settled && favorite_settled {
                 continue;
             }
         }
@@ -335,40 +363,45 @@ async fn apply_watches(
                 .played_at
                 .is_some();
         if watch.watched {
-            if is_played {
-                continue;
-            }
-            let at = watch
-                .watched_at
-                .unwrap_or(now);
-            let mut state = media
-                .mark_played_at(&ctx.db, user, true, release_threshold, at)
-                .await?;
-            if state
-                .last_played_at
-                .is_none()
-            {
-                state.last_played_at = Some(at);
-                state
-                    .save(&ctx.db)
+            if !is_played {
+                let at = watch
+                    .watched_at
+                    .unwrap_or(now);
+                state = media
+                    .mark_played_at(&ctx.db, user, true, release_threshold, at)
                     .await?;
+                if state
+                    .last_played_at
+                    .is_none()
+                {
+                    state.last_played_at = Some(at);
+                    state
+                        .save(&ctx.db)
+                        .await?;
+                }
+                summary.marked_played += 1;
             }
-            summary.marked_played += 1;
         } else if let Some(ticks) = watch
             .position_ticks
             .filter(|t| *t > 0)
         {
-            if is_played || state.playback_position > 0 {
-                continue;
+            if !is_played && state.playback_position <= 0 {
+                state.playback_position = ticks / 10_000_000;
+                state.last_played_at = state
+                    .last_played_at
+                    .or(watch.watched_at);
+                state
+                    .save(&ctx.db)
+                    .await?;
+                summary.positions_restored += 1;
             }
-            state.playback_position = ticks / 10_000_000;
-            state.last_played_at = state
-                .last_played_at
-                .or(watch.watched_at);
+        }
+        if favorite && !state.favorite {
+            state.favorite = true;
             state
                 .save(&ctx.db)
                 .await?;
-            summary.positions_restored += 1;
+            summary.favorited += 1;
         }
     }
     Ok((summary, found))
@@ -1282,6 +1315,16 @@ mod tests {
         }
     }
 
+    /// A favourite with no play state at all, the way a favourites pull
+    /// reports one.
+    fn favorite_row(ids: db::ExternalIds) -> RemoteWatch {
+        RemoteWatch {
+            watched: false,
+            favorite: Some(true),
+            ..remote(ids, None, None)
+        }
+    }
+
     async fn test_user(ctx: &AppContext) -> db::User {
         db::User::get_by_username(&ctx.db, "test")
             .await
@@ -1339,6 +1382,7 @@ mod tests {
             ImportSummary {
                 marked_played: 2,
                 positions_restored: 0,
+                favorited: 0,
                 marked_unplayed: 0,
                 unmatched: 1,
                 unchanged: false,
@@ -1363,6 +1407,125 @@ mod tests {
                 .await
                 .play_count,
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pulled_favorite_marks_the_item_without_playing_it() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let movie = crate::integration_test::seed_movie(ctx).await;
+        let user = test_user(ctx).await;
+        let ids = movie
+            .external_ids
+            .clone();
+
+        let summary = apply_remote_watches(ctx, &user, &[favorite_row(ids.clone())])
+            .await
+            .unwrap();
+        assert_eq!(summary.favorited, 1);
+        assert_eq!(summary.marked_played, 0);
+        let state = state_of(ctx, &movie).await;
+        assert!(state.favorite);
+        assert_eq!(state.play_count, 0);
+
+        // A re-run writes nothing, and a later import that does not mention
+        // the favourite leaves it: favourites are only ever added to.
+        let again = apply_remote_watches(ctx, &user, &[favorite_row(ids.clone())])
+            .await
+            .unwrap();
+        assert_eq!(again.favorited, 0);
+        let quiet = apply_remote_watches(ctx, &user, &[])
+            .await
+            .unwrap();
+        assert_eq!(quiet.favorited, 0);
+        assert!(
+            state_of(ctx, &movie)
+                .await
+                .favorite
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pulled_show_favorite_lands_on_the_series_not_its_episodes() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let episode = crate::integration_test::seed_episode(ctx).await;
+        let series = db::Media::get_by_id(
+            &ctx.db,
+            &episode
+                .grandparent_id
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let user = test_user(ctx).await;
+
+        let summary = apply_remote_watches(
+            ctx,
+            &user,
+            &[favorite_row(
+                series
+                    .external_ids
+                    .clone(),
+            )],
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.favorited, 1);
+        assert_eq!(summary.unmatched, 0);
+        assert!(
+            state_of(ctx, &series)
+                .await
+                .favorite
+        );
+        assert!(
+            !state_of(ctx, &episode)
+                .await
+                .favorite
+        );
+    }
+
+    #[tokio::test]
+    async fn a_favorite_on_an_already_played_item_still_lands() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let movie = crate::integration_test::seed_movie(ctx).await;
+        let user = test_user(ctx).await;
+        let ids = movie
+            .external_ids
+            .clone();
+
+        apply_remote_watches(ctx, &user, &[remote(ids.clone(), None, None)])
+            .await
+            .unwrap();
+        assert_eq!(
+            state_of(ctx, &movie)
+                .await
+                .play_count,
+            1
+        );
+
+        // The play is already settled, but the favourite riding along on a
+        // later row for the same item is not: it still applies.
+        let mut row = remote(ids.clone(), None, None);
+        row.favorite = Some(true);
+        let summary = apply_remote_watches(ctx, &user, &[row])
+            .await
+            .unwrap();
+        assert_eq!(summary.marked_played, 0);
+        assert_eq!(summary.favorited, 1);
+        assert!(
+            state_of(ctx, &movie)
+                .await
+                .favorite
         );
     }
 
@@ -1393,6 +1556,7 @@ mod tests {
             ImportSummary {
                 marked_played: 1,
                 positions_restored: 1,
+                favorited: 0,
                 marked_unplayed: 0,
                 unmatched: 1,
                 unchanged: false,
@@ -1423,6 +1587,7 @@ mod tests {
             ImportSummary {
                 marked_played: 0,
                 positions_restored: 0,
+                favorited: 0,
                 marked_unplayed: 0,
                 unmatched: 1,
                 unchanged: false,
@@ -1685,6 +1850,7 @@ mod tests {
             ImportSummary {
                 marked_played: 1,
                 positions_restored: 0,
+                favorited: 0,
                 marked_unplayed: 0,
                 unmatched: 3,
                 unchanged: false,

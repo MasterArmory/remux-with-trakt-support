@@ -1025,6 +1025,12 @@ fn db_media_to_item_inner(
             image_config: media
                 .collection_image_config
                 .clone(),
+            collection_window_start_md: media
+                .collection_window_start_md
+                .clone(),
+            collection_window_end_md: media
+                .collection_window_end_md
+                .clone(),
             sort_order: media.sort_order,
             stremio_id: media
                 .external_ids

@@ -954,6 +954,9 @@ fn collection_item_filter(
                     kind: Some(vec![db::MediaKind::Collection]),
                     parent_id: Some(collection.id),
                     limit: Some(8),
+                    // Artwork sourcing reflects the group's full contents,
+                    // not today's seasonal visibility window.
+                    ignore_collection_windows: true,
                     ..Default::default()
                 };
             }

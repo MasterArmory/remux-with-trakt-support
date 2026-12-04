@@ -1699,6 +1699,13 @@ pub struct MediaFilter {
     /// container kinds — including smart and catalog collections — are dropped
     /// when empty.
     pub exclude_childless: bool,
+    /// When false (the default), collection rows outside their seasonal
+    /// visibility window (`collection_window_start_md` / `_end_md`) are
+    /// excluded from listing results. Admin/operator paths set this so they
+    /// always see every collection (they have to, to edit them). Direct
+    /// fetches by id use `get_by_id`, not this query path, and are never
+    /// window-filtered.
+    pub ignore_collection_windows: bool,
     pub exclude_ids: Option<Vec<Uuid>>,
     /// Emby `AnyProviderIdEquals` — item must match ANY listed provider ID.
     pub any_provider_ids: Option<api::AnyProviderIds>,
@@ -1874,6 +1881,14 @@ pub struct Media {
     pub collection_default_sort_order: Option<Vec<sdks::remux::SortOrder>>,
     #[sqlx(json(nullable))]
     pub collection_image_config: Option<sdks::remux::CollectionImageConfig>,
+    /// Seasonal visibility window start, "MM-DD" (recurs yearly). `None`
+    /// (with `collection_window_end_md`) = always visible in listings.
+    #[sqlx(default)]
+    pub collection_window_start_md: Option<String>,
+    /// Seasonal visibility window end, "MM-DD". A start later than the end
+    /// wraps the New Year (e.g. 11-20 -> 01-06).
+    #[sqlx(default)]
+    pub collection_window_end_md: Option<String>,
 
     // IPTV / Live TV
     pub live_start: Option<NaiveDateTime>,
@@ -2697,6 +2712,22 @@ impl Media {
             }
         }
 
+        for (field, value) in [
+            (
+                "collection_window_start_md",
+                &self.collection_window_start_md,
+            ),
+            ("collection_window_end_md", &self.collection_window_end_md),
+        ] {
+            if let Some(md) = value {
+                if parse_month_day(md).is_none() {
+                    return Err(MediaError::ValidationError(format!(
+                        "{field} must be a month-day in MM-DD form, got '{md}'"
+                    )));
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -2795,9 +2826,9 @@ impl Media {
             collection_smart_filter, country, program_kind, collection_latest_auto_unplayed, collection_latest_sort_digital,
             collection_default_sort, collection_default_sort_order, collection_image_config,
             original_language, is_locked, locked_fields, album_kind, end_date,
-            user_id, public
+            user_id, public, collection_window_start_md, collection_window_end_md
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52)
         ON CONFLICT (id) DO UPDATE SET
             title = excluded.title,
             kind = excluded.kind,
@@ -2852,7 +2883,9 @@ impl Media {
             album_kind = COALESCE(excluded.album_kind, media.album_kind),
             end_date = COALESCE(excluded.end_date, media.end_date),
             user_id = COALESCE(excluded.user_id, media.user_id),
-            public = excluded.public
+            public = excluded.public,
+            collection_window_start_md = excluded.collection_window_start_md,
+            collection_window_end_md = excluded.collection_window_end_md
         "#,
         )
         .bind(self.id)
@@ -2905,6 +2938,8 @@ impl Media {
         .bind(self.end_date)
         .bind(self.user_id)
         .bind(self.public)
+        .bind(&self.collection_window_start_md)
+        .bind(&self.collection_window_end_md)
         .execute(db)
         .await?;
 
@@ -4815,6 +4850,12 @@ impl Media {
                 None
             };
 
+        // Bound into the window-visibility clause below; computed once so
+        // both builders agree on the date at a midnight boundary.
+        let today_md = chrono::Local::now()
+            .format("%m-%d")
+            .to_string();
+
         for qb in [&mut count_qb, &mut records_qb] {
             if is_genre_scope_query {
                 // Filter genres by their media_relations to items within the parent scope.
@@ -5349,6 +5390,17 @@ impl Media {
                 if let Some(ref pf) = filter.policy_filter {
                     push_collection_visibility(qb, pf);
                 }
+            }
+
+            // Seasonal visibility windows: a collection outside its window
+            // is hidden from listings (browse views, library lists) but the
+            // row itself is untouched — direct fetch by id goes through
+            // `get_by_id`, not this path, and admin/operator paths opt out
+            // via the filter flag. Not a policy filter rule, so the
+            // container-only guard above does not apply; the clause itself
+            // only ever matches collection rows.
+            if !filter.ignore_collection_windows {
+                push_collection_window_visibility(qb, &today_md);
             }
         }
 
@@ -7299,6 +7351,9 @@ impl Media {
                     && !filter
                         .include_childless
                         .unwrap_or(false),
+                // Admins always see collections, in or out of their
+                // seasonal visibility window (they have to, to edit them).
+                ignore_collection_windows: user.map_or(false, |u| u.is_admin),
                 any_provider_ids: filter.any_provider_ids(),
                 ..Default::default()
             },
@@ -9060,6 +9115,90 @@ fn kinds_are_container_only(kinds: &[MediaKind]) -> bool {
                     MediaKind::Collection | MediaKind::Folder | MediaKind::Playlist
                 )
             })
+}
+
+/// Parses a "MM-DD" month-day into (month, day). February 29 is accepted:
+/// the window recurs yearly, and a 02-29 boundary orders naturally between
+/// 02-28 and 03-01 in (month, day) order in non-leap years too.
+pub fn parse_month_day(md: &str) -> Option<(u32, u32)> {
+    let (month, day) = md.split_once('-')?;
+    if month.len() != 2 || day.len() != 2 {
+        return None;
+    }
+    let month: u32 = month
+        .parse()
+        .ok()?;
+    let day: u32 = day
+        .parse()
+        .ok()?;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 29,
+        _ => return None,
+    };
+    if day == 0 || day > max_day {
+        return None;
+    }
+    Some((month, day))
+}
+
+/// Whether a collection carrying the given seasonal visibility window is in
+/// season on `today_md` ("MM-DD"). A missing or unparseable side means no
+/// window: always visible. A start later than the end wraps the New Year
+/// (Christmas: 11-20 -> 01-06).
+pub fn collection_window_visible(
+    start_md: Option<&str>,
+    end_md: Option<&str>,
+    today_md: &str,
+) -> bool {
+    let (Some(start), Some(end), Some(today)) = (
+        start_md.and_then(parse_month_day),
+        end_md.and_then(parse_month_day),
+        parse_month_day(today_md),
+    ) else {
+        return true;
+    };
+    if start <= end {
+        start <= today && today <= end
+    } else {
+        today >= start || today <= end
+    }
+}
+
+/// Pushes the `AND ...` clause that hides collection rows outside their
+/// seasonal visibility window from listing results. Mirrors
+/// [`collection_window_visible`] in SQL ("MM-DD" strings order
+/// chronologically), and lives in the shared count/records condition loop
+/// for the same reason as [`push_collection_visibility`]: a post-query
+/// Rust-side retain would silently produce short pages and an inaccurate
+/// total once a query is paginated. Only collection rows are affected —
+/// every other kind passes unconditionally — and callers opt out for
+/// admin/operator paths via `MediaFilter::ignore_collection_windows`;
+/// direct fetches by id are exempted by the caller-side gate.
+fn push_collection_window_visibility<'a>(
+    qb: &mut sqlx::QueryBuilder<'a, sqlx::Sqlite>,
+    today_md: &'a str,
+) {
+    qb.push(
+        " AND (media.kind != 'collection' \
+         OR media.collection_window_start_md IS NULL \
+         OR media.collection_window_end_md IS NULL \
+         OR (media.collection_window_start_md <= media.collection_window_end_md \
+             AND ",
+    );
+    qb.push_bind(today_md);
+    qb.push(" >= media.collection_window_start_md AND ");
+    qb.push_bind(today_md);
+    qb.push(
+        " <= media.collection_window_end_md) \
+         OR (media.collection_window_start_md > media.collection_window_end_md \
+             AND (",
+    );
+    qb.push_bind(today_md);
+    qb.push(" >= media.collection_window_start_md OR ");
+    qb.push_bind(today_md);
+    qb.push(" <= media.collection_window_end_md)))");
 }
 
 /// Pushes the `AND ...` clauses that restrict container rows to the ones a
@@ -15891,6 +16030,202 @@ mod genre_ids_filter_tests {
         )
         .await;
         assert_eq!(only, vec!["Shown Collection"], "{only:?}");
+    }
+
+    #[test]
+    fn month_day_parsing() {
+        assert_eq!(parse_month_day("11-20"), Some((11, 20)));
+        assert_eq!(parse_month_day("01-06"), Some((1, 6)));
+        assert_eq!(parse_month_day("02-29"), Some((2, 29)));
+        assert_eq!(parse_month_day("02-30"), None);
+        assert_eq!(parse_month_day("04-31"), None);
+        assert_eq!(parse_month_day("13-01"), None);
+        assert_eq!(parse_month_day("00-10"), None);
+        assert_eq!(parse_month_day("12-00"), None);
+        assert_eq!(parse_month_day("1-6"), None);
+        assert_eq!(parse_month_day("2026-12-25"), None);
+        assert_eq!(parse_month_day(""), None);
+    }
+
+    #[test]
+    fn collection_window_visibility_cases() {
+        // No window (or a half window): always visible.
+        assert!(collection_window_visible(None, None, "06-15"));
+        assert!(collection_window_visible(Some("11-20"), None, "06-15"));
+        assert!(collection_window_visible(None, Some("01-06"), "06-15"));
+        // An unparseable stored value behaves as no window.
+        assert!(collection_window_visible(
+            Some("junk"),
+            Some("01-06"),
+            "06-15"
+        ));
+        // Plain window, inclusive on both ends.
+        assert!(collection_window_visible(
+            Some("03-01"),
+            Some("03-31"),
+            "03-01"
+        ));
+        assert!(collection_window_visible(
+            Some("03-01"),
+            Some("03-31"),
+            "03-15"
+        ));
+        assert!(collection_window_visible(
+            Some("03-01"),
+            Some("03-31"),
+            "03-31"
+        ));
+        assert!(!collection_window_visible(
+            Some("03-01"),
+            Some("03-31"),
+            "02-28"
+        ));
+        assert!(!collection_window_visible(
+            Some("03-01"),
+            Some("03-31"),
+            "04-01"
+        ));
+        // Wrap-around window (Christmas: Nov 20 -> Jan 6).
+        assert!(collection_window_visible(
+            Some("11-20"),
+            Some("01-06"),
+            "11-20"
+        ));
+        assert!(collection_window_visible(
+            Some("11-20"),
+            Some("01-06"),
+            "12-25"
+        ));
+        assert!(collection_window_visible(
+            Some("11-20"),
+            Some("01-06"),
+            "01-01"
+        ));
+        assert!(collection_window_visible(
+            Some("11-20"),
+            Some("01-06"),
+            "01-06"
+        ));
+        assert!(!collection_window_visible(
+            Some("11-20"),
+            Some("01-06"),
+            "11-19"
+        ));
+        assert!(!collection_window_visible(
+            Some("11-20"),
+            Some("01-06"),
+            "01-07"
+        ));
+        assert!(!collection_window_visible(
+            Some("11-20"),
+            Some("01-06"),
+            "07-04"
+        ));
+    }
+
+    async fn save_windowed_collection(
+        db: &sqlx::SqlitePool,
+        title: &str,
+        start: Option<&str>,
+        end: Option<&str>,
+    ) -> Uuid {
+        let mut m = Media {
+            title: title.to_string(),
+            kind: MediaKind::Collection,
+            collection_kind: Some(CollectionKind::Manual),
+            collection_window_start_md: start.map(|s| s.to_string()),
+            collection_window_end_md: end.map(|s| s.to_string()),
+            ..Default::default()
+        };
+        m.save(db)
+            .await
+            .unwrap();
+        m.id
+    }
+
+    /// Seasonal visibility windows at the listing-query level: in-window and
+    /// windowless collections list for everyone; out-of-window ones are
+    /// hidden unless the caller takes the admin/operator opt-out.
+    #[tokio::test]
+    async fn collection_windows_hide_out_of_season_collections_from_listings() {
+        use chrono::Datelike;
+
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+
+        // Month-days are computed from today on a leap-year cycle so the
+        // test holds on any date: -10/+10 always brackets today, +40/+50
+        // never contains it, and the two wrap constructions (-200/+10,
+        // +10/-10) land on either side of the year boundary relative to
+        // today.
+        let today = chrono::Local::now().date_naive();
+        let cycle =
+            chrono::NaiveDate::from_ymd_opt(2000, today.month(), today.day()).unwrap();
+        let shifted = |days: i64| {
+            let d = cycle + chrono::Duration::days(days);
+            format!("{:02}-{:02}", d.month(), d.day())
+        };
+
+        save_windowed_collection(
+            db,
+            "In Season",
+            Some(&shifted(-10)),
+            Some(&shifted(10)),
+        )
+        .await;
+        save_windowed_collection(
+            db,
+            "Out Of Season",
+            Some(&shifted(40)),
+            Some(&shifted(50)),
+        )
+        .await;
+        save_windowed_collection(
+            db,
+            "Wrap Season",
+            Some(&shifted(-200)),
+            Some(&shifted(10)),
+        )
+        .await;
+        save_windowed_collection(
+            db,
+            "Wrap Off Season",
+            Some(&shifted(10)),
+            Some(&shifted(-10)),
+        )
+        .await;
+        save_windowed_collection(db, "No Window", None, None).await;
+
+        let listing = |ignore: bool| MediaFilter {
+            kind: Some(vec![MediaKind::Collection]),
+            ignore_collection_windows: ignore,
+            ..Default::default()
+        };
+
+        let normal = titles_of(db, listing(false)).await;
+        assert!(normal.contains(&"In Season".to_string()), "{normal:?}");
+        assert!(normal.contains(&"Wrap Season".to_string()), "{normal:?}");
+        assert!(normal.contains(&"No Window".to_string()), "{normal:?}");
+        assert!(!normal.contains(&"Out Of Season".to_string()), "{normal:?}");
+        assert!(
+            !normal.contains(&"Wrap Off Season".to_string()),
+            "{normal:?}"
+        );
+
+        let admin = titles_of(db, listing(true)).await;
+        for title in [
+            "In Season",
+            "Out Of Season",
+            "Wrap Season",
+            "Wrap Off Season",
+            "No Window",
+        ] {
+            assert!(admin.contains(&title.to_string()), "{admin:?}");
+        }
     }
 
     /// The child count of a smart collection of collections must match what

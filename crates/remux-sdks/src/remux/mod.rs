@@ -1347,6 +1347,11 @@ pub struct VirtualFolderInfo {
     pub collection_kind: Option<String>,
     pub promoted: Option<bool>,
     pub collection_max_items: Option<i64>,
+    /// Seasonal visibility window start, "MM-DD" (recurs yearly).
+    pub collection_window_start_md: Option<String>,
+    /// Seasonal visibility window end, "MM-DD"; a start later than the end
+    /// wraps the New Year.
+    pub collection_window_end_md: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1357,6 +1362,8 @@ pub struct CreateVirtualFolderPayload {
     pub collection_kind: Option<String>,
     pub promoted: Option<bool>,
     pub sort_order: Option<i64>,
+    pub collection_window_start_md: Option<String>,
+    pub collection_window_end_md: Option<String>,
 }
 
 /// A single catalog discovered from a user-configured Stremio manifest.
@@ -1432,6 +1439,8 @@ pub struct UpdateVirtualFolderPayload {
     pub collection_kind: Option<String>,
     pub promoted: Option<bool>,
     pub collection_max_items: Option<i64>,
+    pub collection_window_start_md: Option<String>,
+    pub collection_window_end_md: Option<String>,
 }
 
 #[dto]
@@ -1448,6 +1457,8 @@ pub struct PatchItemPayload {
     pub collection_default_sort: Option<Vec<ItemSortBy>>,
     pub collection_default_sort_order: Option<Vec<SortOrder>>,
     pub image_config: Option<CollectionImageConfig>,
+    pub collection_window_start_md: Option<String>,
+    pub collection_window_end_md: Option<String>,
 }
 
 #[dto]
@@ -4734,6 +4745,12 @@ pub struct RemuxInfo {
     pub collection_default_sort: Option<Vec<ItemSortBy>>,
     pub collection_default_sort_order: Option<Vec<SortOrder>>,
     pub image_config: Option<CollectionImageConfig>,
+    /// Seasonal visibility window start, "MM-DD" (recurs yearly); `None`
+    /// (with the end) = always visible in listings.
+    pub collection_window_start_md: Option<String>,
+    /// Seasonal visibility window end, "MM-DD"; a start later than the end
+    /// wraps the New Year.
+    pub collection_window_end_md: Option<String>,
     /// Stored display order (`DisplayOrder` sort); `None` sorts last.
     pub sort_order: Option<i64>,
     /// Whether the requesting user has this item on their watchlist.

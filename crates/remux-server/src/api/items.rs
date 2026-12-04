@@ -2917,7 +2917,7 @@ pub async fn items_filters(
 #[get("/library/mediafolders")]
 pub async fn library_mediafolders(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
+    session: auth::AuthSession,
 ) -> Result<impl IntoResponse> {
     let items = db::Media::get_by_filter(
         &state
@@ -2926,6 +2926,9 @@ pub async fn library_mediafolders(
         &db::MediaFilter {
             kind: Some(vec![db::MediaKind::Collection, db::MediaKind::Folder]),
             promoted: Some(true),
+            ignore_collection_windows: session
+                .user
+                .is_admin,
             ..Default::default()
         },
     )
@@ -2946,7 +2949,7 @@ pub async fn library_mediafolders(
 #[get("/library/virtualfolders")]
 pub async fn library_virtualfolders(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
+    session: auth::AuthSession,
 ) -> Result<impl IntoResponse> {
     let folders = db::Media::get_by_filter(
         &state
@@ -2955,6 +2958,9 @@ pub async fn library_virtualfolders(
         &db::MediaFilter {
             kind: Some(vec![db::MediaKind::Collection, db::MediaKind::Folder]),
             promoted: Some(true),
+            ignore_collection_windows: session
+                .user
+                .is_admin,
             ..Default::default()
         },
     )
@@ -2985,7 +2991,43 @@ fn media_to_virtual_folder(m: db::Media) -> api::VirtualFolderInfo {
             .map(|k| k.to_string()),
         promoted: Some(m.is_promoted()),
         collection_max_items: m.collection_max_items,
+        collection_window_start_md: m
+            .collection_window_start_md
+            .clone(),
+        collection_window_end_md: m
+            .collection_window_end_md
+            .clone(),
         ..Default::default()
+    }
+}
+
+/// Validates a seasonal visibility window month-day from an API payload.
+/// An empty string is the "clear the window" sentinel and is always valid.
+fn validate_window_md(field: &str, value: &str) -> Result<()> {
+    if !value.is_empty() && db::parse_month_day(value).is_none() {
+        return Err(anyhow::anyhow!(
+            "{field} must be a month-day in MM-DD form, got '{value}'"
+        ))
+        .context_bad_request("Invalid collection visibility window");
+    }
+    Ok(())
+}
+
+/// Resolves an update payload's window field to the value to store:
+/// absent = keep the existing value, "" = clear (NULL), otherwise the
+/// validated month-day.
+fn resolve_window_update(
+    field: &str,
+    payload_value: Option<&str>,
+    existing: Option<&str>,
+) -> Result<Option<String>> {
+    match payload_value {
+        None => Ok(existing.map(|s| s.to_string())),
+        Some("") => Ok(None),
+        Some(v) => {
+            validate_window_md(field, v)?;
+            Ok(Some(v.to_string()))
+        }
     }
 }
 
@@ -2997,6 +3039,8 @@ pub struct VirtualFolderRequest {
     collection_kind: Option<String>,
     promoted: Option<bool>,
     sort_order: Option<i64>,
+    collection_window_start_md: Option<String>,
+    collection_window_end_md: Option<String>,
 }
 
 #[post("/library/virtualfolders")]
@@ -3022,6 +3066,22 @@ pub async fn create_virtual_folder(
         .promoted
         .unwrap_or(false);
 
+    // "" on create simply means no window.
+    let window_start = payload
+        .collection_window_start_md
+        .as_deref()
+        .filter(|s| !s.is_empty());
+    let window_end = payload
+        .collection_window_end_md
+        .as_deref()
+        .filter(|s| !s.is_empty());
+    if let Some(v) = window_start {
+        validate_window_md("collection_window_start_md", v)?;
+    }
+    if let Some(v) = window_end {
+        validate_window_md("collection_window_end_md", v)?;
+    }
+
     let mut media = db::Media {
         title: payload.name,
         kind: db::MediaKind::Collection,
@@ -3029,6 +3089,8 @@ pub async fn create_virtual_folder(
         collection_media_kind,
         promoted,
         sort_order: payload.sort_order,
+        collection_window_start_md: window_start.map(|s| s.to_string()),
+        collection_window_end_md: window_end.map(|s| s.to_string()),
         ..Default::default()
     };
 
@@ -3053,6 +3115,8 @@ pub struct UpdateVirtualFolderRequest {
     promoted: Option<bool>,
     collection_max_items: Option<i64>,
     sort_order: Option<i64>,
+    collection_window_start_md: Option<String>,
+    collection_window_end_md: Option<String>,
 }
 
 #[post("/library/virtualfolders/libraryoptions")]
@@ -3092,8 +3156,27 @@ pub async fn update_virtual_folder(
         .unwrap_or(false);
     let updated_at = Utc::now().naive_utc();
 
+    let window_start = resolve_window_update(
+        "collection_window_start_md",
+        payload
+            .collection_window_start_md
+            .as_deref(),
+        media
+            .collection_window_start_md
+            .as_deref(),
+    )?;
+    let window_end = resolve_window_update(
+        "collection_window_end_md",
+        payload
+            .collection_window_end_md
+            .as_deref(),
+        media
+            .collection_window_end_md
+            .as_deref(),
+    )?;
+
     sqlx::query(
-        "UPDATE media SET title = $1, promoted = $2, collection_media_kind = $3, collection_kind = $4, collection_max_items = $5, updated_at = $6, sort_order = $8 WHERE id = $7",
+        "UPDATE media SET title = $1, promoted = $2, collection_media_kind = $3, collection_kind = $4, collection_max_items = $5, updated_at = $6, sort_order = $8, collection_window_start_md = $9, collection_window_end_md = $10 WHERE id = $7",
     )
     .bind(&payload.name)
     .bind(promoted)
@@ -3103,6 +3186,8 @@ pub async fn update_virtual_folder(
     .bind(updated_at)
     .bind(payload.id)
     .bind(payload.sort_order)
+    .bind(window_start)
+    .bind(window_end)
     .execute(&state.ctx.db)
     .await?;
 
@@ -3127,6 +3212,8 @@ pub async fn delete_virtual_folder(
             .db,
         &db::MediaFilter {
             kind: Some(vec![db::MediaKind::Collection]),
+            // Admin path: an out-of-window collection must still be deletable.
+            ignore_collection_windows: true,
             ..Default::default()
         },
     )
@@ -4135,6 +4222,8 @@ pub struct PatchItemRequest {
     collection_default_sort: Option<Vec<api::ItemSortBy>>,
     collection_default_sort_order: Option<Vec<api::SortOrder>>,
     image_config: Option<sdks::remux::CollectionImageConfig>,
+    collection_window_start_md: Option<String>,
+    collection_window_end_md: Option<String>,
 }
 
 #[patch("/items/{id}")]
@@ -4232,6 +4321,27 @@ pub async fn patch_item(
     if let Some(ref cfg) = payload.image_config {
         qb.push(", collection_image_config = ")
             .push_bind(sqlx::types::Json(cfg));
+    }
+    // Window fields are tri-state here: absent leaves the stored value,
+    // "" clears it (NULL = always visible), anything else must parse as
+    // MM-DD.
+    if let Some(md) = &payload.collection_window_start_md {
+        if md.is_empty() {
+            qb.push(", collection_window_start_md = NULL");
+        } else {
+            validate_window_md("collection_window_start_md", md)?;
+            qb.push(", collection_window_start_md = ")
+                .push_bind(md);
+        }
+    }
+    if let Some(md) = &payload.collection_window_end_md {
+        if md.is_empty() {
+            qb.push(", collection_window_end_md = NULL");
+        } else {
+            validate_window_md("collection_window_end_md", md)?;
+            qb.push(", collection_window_end_md = ")
+                .push_bind(md);
+        }
     }
 
     qb.push(" WHERE id = ")

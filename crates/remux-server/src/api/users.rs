@@ -1484,6 +1484,7 @@ async fn default_userviews(
     user_id: Uuid,
     policy: Option<&api::UserPolicy>,
     excluded_view_ids: Option<&[Uuid]>,
+    is_admin: bool,
 ) -> Result<(Vec<db::Media>, bool)> {
     // When the policy restricts folder access, scope the DB query to only those
     // views — this avoids counting children for every promoted collection.
@@ -1510,6 +1511,8 @@ async fn default_userviews(
         exclude_ids: excluded_view_ids.map(|ids| ids.to_vec()),
         promoted: Some(true),
         exclude_childless: true,
+        // Admins see libraries outside their seasonal visibility window.
+        ignore_collection_windows: is_admin,
         user_id: Some(user_id),
         sort_by: vec![api::ItemSortBy::DisplayOrder],
         sort_order: vec![api::SortOrder::Ascending],
@@ -1586,6 +1589,7 @@ pub(crate) async fn user_dtos(
                 user.policy
                     .as_deref(),
                 (!excluded.is_empty()).then_some(excluded.as_slice()),
+                user.is_admin,
             )
             .await?;
             Some(
@@ -1670,8 +1674,11 @@ async fn normalize_ordered_views(
         .filter_map(|s| Uuid::parse_str(s).ok())
         .collect();
 
-    let target_policy = db::User::get_by_id(db, &target_id)
-        .await?
+    let target_user = db::User::get_by_id(db, &target_id).await?;
+    let target_is_admin = target_user
+        .as_ref()
+        .map_or(false, |u| u.is_admin);
+    let target_policy = target_user
         .and_then(|u| u.policy)
         .map(|p| p.0);
     let excluded_view_ids: Vec<Uuid> = payload
@@ -1686,8 +1693,14 @@ async fn normalize_ordered_views(
     // regardless of where (or whether) it appears in `posted`, so it never
     // affects whether an override actually changes anything — left out of
     // this comparison entirely rather than tacked onto both sides.
-    let (libraries, _has_channels) =
-        default_userviews(db, target_id, target_policy.as_ref(), excluded).await?;
+    let (libraries, _has_channels) = default_userviews(
+        db,
+        target_id,
+        target_policy.as_ref(),
+        excluded,
+        target_is_admin,
+    )
+    .await?;
     let default_ids: Vec<Uuid> = libraries
         .into_iter()
         .map(|m| m.id)
@@ -1752,6 +1765,9 @@ pub async fn userviews(
             .id,
         policy,
         excluded_view_ids.as_deref(),
+        session
+            .user
+            .is_admin,
     )
     .await?;
 
@@ -1806,11 +1822,14 @@ pub async fn userviews(
 #[get("/userviews/groupingoptions")]
 pub async fn userviews_groupingoptions(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
+    session: auth::AuthSession,
 ) -> Result<impl IntoResponse> {
     let filter = db::MediaFilter {
         kind: Some(vec![db::MediaKind::Collection, db::MediaKind::Folder]),
         promoted: Some(true),
+        ignore_collection_windows: session
+            .user
+            .is_admin,
         ..Default::default()
     };
     let items = db::Media::get_by_filter(
